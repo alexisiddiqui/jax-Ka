@@ -73,16 +73,22 @@ def read_fasta(path):
     return out
 
 
-def number_chunk(items):
+def number_chunk(items,details=False):
     from anarci import anarci
     nums,alignments,_=anarci(items,scheme='imgt',allowed_species=None,allow={'H','K','L'},assign_germline=False,ncpu=1)
     results={}
     for (key,_),domains,info in zip(items,nums,alignments):
         results[key]=[]
         for (numbering,start,end),ali in zip(domains or [],info or []):
-            results[key].append(dict(chain_type=ali['chain_type'],start=int(start),end=int(end),
+            domain=dict(chain_type=ali['chain_type'],start=int(start),end=int(end),
                 bitscore=float(ali['bitscore']),evalue=float(ali['evalue']),
-                cdr3=[[int(p[0]),p[1].strip(),a] for p,a in numbering if 105<=p[0]<=117 and a!='-']))
+                cdr3=[[int(p[0]),p[1].strip(),a] for p,a in numbering if 105<=p[0]<=117 and a!='-'])
+            if details:
+                domain.update(species=ali.get('species'),scheme='imgt',
+                    cdr1=[[int(p[0]),p[1].strip(),a] for p,a in numbering if 27<=p[0]<=38 and a!='-'],
+                    cdr2=[[int(p[0]),p[1].strip(),a] for p,a in numbering if 56<=p[0]<=65 and a!='-'],
+                    numbering=[[int(p[0]),p[1].strip(),a] for p,a in numbering])
+            results[key].append(domain)
     return results
 
 
@@ -105,7 +111,8 @@ def partition_chains(sequences,numbered):
     ab=[];ag=[];evidence=[]
     for i,row in enumerate(sequences):
         domains=numbered.get(sequence_key(row['sequence']),[])
-        valid=[d for d in domains if d['chain_type'] in ('H','K','L') and d.get('cdr3')]
+        from masif_partner_units import antibody_domains
+        valid=antibody_domains(row['sequence'],numbered)
         if valid:
             ab.append(i);evidence.append(dict(chain_index=i,chain=row['chain'],
                 role='Ab',domain_types=[d['chain_type'] for d in valid],evidence='ANARCI IMGT H/K/L'))
