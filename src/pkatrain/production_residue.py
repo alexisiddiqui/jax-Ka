@@ -6,7 +6,8 @@ Table residue-rsa-v1 (<pinder output>/residue-rsa-v1, every manifest record; `py
 under scripts/sqfs_run.sh; definitions of residue-edges-v1/residue_pairs.py, which it reproduces on the shared complexes):
   rsa.npy        (nodes, 2) float32 relative SASA: column 0 bound (AB together), column 1 free (each chain alone); biotite
                  Shrake-Rupley, ProtOr radii, 100 points, Tien et al. 2013 maxima; NaN for a node without heavy atoms
-  chain.npy      (nodes,) int16 chain code (0, 1, ... in sorted chain-id order)
+  chain.npy      (nodes,) int16 physical chain code (0, 1, ... in sorted chain-id order)
+  side.npy       optional interaction side code; when present, free RSA and pairs are per side, not per chain
   offsets.npy, ids.json
   pair_offsets.npy, pair_i.npy, pair_j.npy (int32 node indices, i < j, different chains), pair_d.npy (float32 minimum
                  heavy-atom distance, every cross-chain pair <= 10 A in the bound complex)
@@ -58,19 +59,29 @@ def _init(store_path): W["store"] = ProductionStore(Path(store_path))
 
 
 def _one(cid):
-    import biotite.structure as struc
-    from scipy.spatial import cKDTree
     from jaxpropka.topology import load_topology
-    from .gqt_paired_pinder import _read_cif_gz
+    from .gqt_paired_pinder import _read_cif_gz, residue_sides
     from .production_graphs import PINDER, source
     root = Path(os.environ["PKABENCH_RUNTIME"]); atoms = _read_cif_gz(source(root, f"{PINDER}/entries/{cid}") / "AB.cif.gz")
-    keys = load_topology(atoms, gap_policy="cap", freeze_disulfides=True).keys; n = int(W["store"].raw(cid)["nodes"].shape[0])
+    topology = load_topology(atoms, gap_policy="cap", freeze_disulfides=True)
+    keys = topology.keys; n = int(W["store"].raw(cid)["nodes"].shape[0])
     if n != len(keys): raise AssertionError((cid, "topology keys differ from graph nodes", n, len(keys)))
+    sides = residue_sides(topology, source(root, f"{PINDER}/entries/{cid}"))
+    return cid, *residue_geometry(atoms, keys, sides), sides
+
+
+def residue_geometry(atoms, keys, sides=None):
+    """Bound/free RSA and contacts; free units are sides when provided, chains otherwise."""
+    import biotite.structure as struc
+    from scipy.spatial import cKDTree
+    n = len(keys)
     lookup = {(k.chain, k.number, k.insertion): i for i, k in enumerate(keys)}
     heavy = atoms[(atoms.element != "H") & (atoms.element != "D") & ~atoms.hetero]
     node = np.array([lookup.get((str(c), int(r), str(i).strip()), -1) for c, r, i in zip(heavy.chain_id, heavy.res_id, heavy.ins_code)], np.int64)
     heavy = heavy[node >= 0]; node = node[node >= 0]
     chain = np.unique(np.array([k.chain for k in keys]), return_inverse=True)[1].astype(np.int16)
+    unit = chain if sides is None else np.asarray(sides)
+    if unit.shape != (n,): raise ValueError("one side code per residue required")
     names = {}
     for i, r in zip(node, heavy.res_name): names.setdefault(int(i), str(r))
 
@@ -80,14 +91,15 @@ def _one(cid):
         for i in np.unique(idx): out[i] = total[i] / MAX_ASA.get(names[int(i)], 200)
         return out
     bound = rsa(np.ones(len(heavy), bool)); free = np.full(n, np.nan, np.float32)
-    for c in np.unique(heavy.chain_id):
-        m = heavy.chain_id == c; part = rsa(m); rows = np.unique(node[m]); free[rows] = part[rows]
+    groups = heavy.chain_id if sides is None else unit[node]
+    for c in np.unique(groups):
+        m = groups == c; part = rsa(m); rows = np.unique(node[m]); free[rows] = part[rows]
     tree = cKDTree(heavy.coord.astype(np.float64)); ap = tree.query_pairs(CUTOFF_A, output_type="ndarray")
-    a, b = node[ap[:, 0]], node[ap[:, 1]]; cross = chain[a] != chain[b]
+    a, b = node[ap[:, 0]], node[ap[:, 1]]; cross = unit[a] != unit[b]
     d = np.linalg.norm(heavy.coord[ap[cross, 0]] - heavy.coord[ap[cross, 1]], axis=1); a, b = a[cross], b[cross]
     lo, hi = np.minimum(a, b), np.maximum(a, b); key = lo * n + hi
     uniq, inv = np.unique(key, return_inverse=True); mind = np.full(len(uniq), np.inf); np.minimum.at(mind, inv, d)
-    return cid, np.stack((bound, free), axis=1), chain, (uniq // n).astype(np.int32), (uniq % n).astype(np.int32), mind.astype(np.float32)
+    return np.stack((bound, free), axis=1), chain, (uniq // n).astype(np.int32), (uniq % n).astype(np.int32), mind.astype(np.float32)
 
 
 def build(root, workers=70, limit=None):
@@ -99,33 +111,59 @@ def build(root, workers=70, limit=None):
     np.save(out / "offsets.npy", offsets); np.save(out / "pair_offsets.npy", pair_offsets)
     for k, name in ((3, "pair_i"), (4, "pair_j"), (5, "pair_d")): np.save(out / f"{name}.npy", np.concatenate([r[k] for r in done]))
     atomic_json(out / "ids.json", ids); files = ["rsa.npy", "chain.npy", "offsets.npy", "ids.json", "pair_offsets.npy", "pair_i.npy", "pair_j.npy", "pair_d.npy"]
+    side_table = any(r[6] is not None for r in done)
+    if side_table:
+        np.save(out / "side.npy", np.concatenate([r[2] if r[6] is None else r[6] for r in done]).astype(np.int16)); files.append("side.npy")
     summary = {"version": TABLE, "definition": __doc__.split("\n\n")[1].replace("\n", " "), "structures": len(ids), "nodes": int(offsets[-1]),
                "pairs_10A": int(pair_offsets[-1]), "nan_free": int(np.isnan(rsa[:, 1]).sum()), "nan_bound": int(np.isnan(rsa[:, 0]).sum()),
                "bound_above_free": int(np.sum(rsa[:, 0] > rsa[:, 1] + 1e-6)), "buried_on_binding_gt_0.05": float(np.nanmean((rsa[:, 1] - rsa[:, 0]) > 0.05)),
                "manifest_sha256": digest(output(root, "pinder") / "manifest-v1.json"), "files": {f: digest(out / f) for f in files},
                "seconds": round(time.time() - began, 1), "test_data_included": False}
+    if side_table: summary["free_unit"] = "side"
     atomic_json(out / "verification.json", summary); return summary
 
 
 class ResidueTable:
-    """Per-residue RSA (bound, free), chain codes and cross-chain contacts by complex id."""
+    """Per-residue RSA, physical chains, optional interaction sides and cross-side contacts."""
 
     def __init__(self, root, table=TABLE):
         path = output(root, "pinder") / table; self.verification_sha256 = digest(path / "verification.json")
         self.index = {cid: i for i, cid in enumerate(read(path / "ids.json"))}; self.offsets = np.load(path / "offsets.npy")
         self.rsa = np.load(path / "rsa.npy", mmap_mode="r"); self.chain = np.load(path / "chain.npy", mmap_mode="r")
+        self.side = None
+        if (path / "side.npy").exists():
+            verification = read(path / "verification.json")
+            if verification.get("free_unit") != "side" or verification.get("files", {}).get("side.npy") != digest(path / "side.npy"):
+                raise ValueError("side table must certify side-based free RSA")
+            self.side = np.load(path / "side.npy", mmap_mode="r")
+            if self.side.shape != self.chain.shape or self.side.dtype.kind not in "iu" or np.any(self.side < 0):
+                raise ValueError("invalid per-residue side codes")
         self.pair_offsets = np.load(path / "pair_offsets.npy")
         self.i, self.j, self.d = (np.load(path / f"pair_{k}.npy", mmap_mode="r") for k in ("i", "j", "d"))
 
     def row(self, cid):
         k = self.index[cid]; a, b = self.offsets[k], self.offsets[k + 1]; p, q = self.pair_offsets[k], self.pair_offsets[k + 1]
-        return {"rsa": np.asarray(self.rsa[a:b], np.float32), "chain": np.asarray(self.chain[a:b], np.int64),
+        row = {"rsa": np.asarray(self.rsa[a:b], np.float32), "chain": np.asarray(self.chain[a:b], np.int64),
                 "i": np.asarray(self.i[p:q], np.int64), "j": np.asarray(self.j[p:q], np.int64), "d": np.asarray(self.d[p:q], np.float32)}
+        if self.side is not None: row["side"] = np.asarray(self.side[a:b], np.int64)
+        return cross_contacts(row)
+
+
+def interaction_sides(r):
+    """Logical interaction side, retaining physical chain codes for legacy rows."""
+    return r.get("side", r["chain"])
+
+
+def cross_contacts(r):
+    """Ignore same-side entries even if an input contact list includes H-L pairs."""
+    if "side" not in r: return r
+    side = interaction_sides(r); keep = side[r["i"]] != side[r["j"]]
+    return {**r, **{k: r[k][keep] for k in ("i", "j", "d")}}
 
 
 def surface_pairs(r):
     """Every cross-chain pair of surface residues (free RSA >= 0.1), a < b."""
-    surf = np.flatnonzero(np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA); c = r["chain"][surf]; pa, pb = [], []
+    surf = np.flatnonzero(np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA); c = interaction_sides(r)[surf]; pa, pb = [], []
     codes = np.unique(c)
     for x in range(len(codes)):
         for y in range(x + 1, len(codes)):
@@ -136,6 +174,7 @@ def surface_pairs(r):
 
 def pair_targets(r, a, b):
     """Soft targets for node pairs (0 where the pair is not a <= 10 A contact)."""
+    r = cross_contacts(r)
     n = len(r["rsa"]); key = r["i"] * n + r["j"]; q = np.minimum(a, b) * n + np.maximum(a, b)
     if not len(key): return np.zeros(len(a), np.float32)
     pos = np.minimum(np.searchsorted(key, q), len(key) - 1); return np.where(key[pos] == q, soft(r["d"][pos]), 0.0).astype(np.float32)
@@ -143,8 +182,9 @@ def pair_targets(r, a, b):
 
 def sample_pairs(r, rng, size=PAIRS):
     """(a, b, target, weight) for one training complex: half contacts between surface residues, half uniform surface pairs."""
+    r = cross_contacts(r)
     out = (np.zeros(size, np.int32), np.zeros(size, np.int32), np.zeros(size, np.float32), np.zeros(size, np.float32))
-    surf = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA; s = np.flatnonzero(surf); c = r["chain"]
+    surf = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA; s = np.flatnonzero(surf); c = interaction_sides(r)
     if len(np.unique(c[s])) < 2: return out
     both = surf[r["i"]] & surf[r["j"]]; ci, cj = r["i"][both], r["j"][both]; npos = size // 2 if len(ci) else 0
     k = rng.choice(len(ci), npos) if npos else np.zeros(0, np.int64); m = size - npos
@@ -168,6 +208,11 @@ def attach(graph, table, cid, n, sample, visits, decoy=False, within=False, mask
     quartets (quartet-rank-v1): count Q > 0 adds quartet_idx (2, Q, 4) int32 / quartet_mask (2, Q) float32 (quartet_fields on the
     free branch's node types and node_mask), visit stream [QUARTET_SALT, crc32(id), visit]; 0 (default) attaches nothing."""
     r = table.row(cid)
+    if "side" in r:
+        side = np.zeros(n, np.int32); side[:len(r["rsa"])] = r["side"]
+        if "residue_side" in graph and not np.array_equal(graph["residue_side"][:, :len(r["rsa"])], np.stack((r["side"],) * 2)):
+            raise ValueError("graph and residue-table sides disagree")
+        graph["residue_side"] = np.stack((side, side))
     if len(r["rsa"]) > n: raise AssertionError((cid, "residue table larger than the padded graph"))
     rsa = np.full((2, n), -1.0, np.float32); rsa[:, :len(r["rsa"])] = np.nan_to_num(r["rsa"].T, nan=-1.0); graph["rsa_residue"] = rsa
     if sample:
@@ -255,10 +300,10 @@ def retype(r, aa, rng, slots=DECOY_SLOTS):
     """Re-typed decoy for one complex: (idx (slots,) int32 padded -1, new type (slots,) int32, mask (slots,) float32,
     valid () float32). r: ResidueTable row; aa: residue_types of its nodes."""
     idx = np.full(slots, -1, np.int32); new = np.zeros(slots, np.int32); mask = np.zeros(slots, np.float32); skip = (idx, new, mask, np.float32(0))
-    codes = np.unique(r["chain"])
+    r = cross_contacts(r); side = interaction_sides(r); codes = np.unique(side)
     if len(codes) < 2 or not len(r["d"]): return skip
     chosen = codes[rng.integers(len(codes))]; close = r["d"] <= DECOY_INTERFACE_A
-    ends = np.concatenate((r["i"][close], r["j"][close])); interface = np.unique(ends[r["chain"][ends] == chosen])
+    ends = np.concatenate((r["i"][close], r["j"][close])); interface = np.unique(ends[side[ends] == chosen])
     candidates = interface[RETYPABLE[aa[interface]]]; k = min(int(np.ceil(DECOY_FRACTION * len(candidates))), slots)
     if k < DECOY_MIN: return skip
     pick = np.sort(rng.choice(candidates, k, replace=False))
@@ -394,6 +439,7 @@ CURV_RBF_BINS = 8
 
 def interface_mask(r):
     """(nodes,) bool: surface (free RSA >= 0.1) residues with at least one cross-chain partner <= 10 A."""
+    r = cross_contacts(r)
     has = np.zeros(len(r["rsa"]), bool); has[r["i"]] = True; has[r["j"]] = True
     return has & (np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA)
 
@@ -424,9 +470,10 @@ def within_sample(r, rng, anchors=WITHIN_ANCHORS, candidates=WITHIN_CANDIDATES, 
 
 def _within_distance(r, rng, anchors, candidates, reserve):
     """negatives-v1 within_sample (distance targets), unchanged."""
+    r = cross_contacts(r)
     a = np.zeros(anchors, np.int32); c = np.zeros((anchors, candidates), np.int32); t = np.zeros((anchors, candidates), np.float32)
     mask = np.zeros((anchors, candidates), np.float32); valid = np.zeros(anchors, np.float32); out = (a, c, t, mask, valid)
-    iface = interface_mask(r); idx = np.flatnonzero(iface); chain = r["chain"]
+    iface = interface_mask(r); idx = np.flatnonzero(iface); chain = interaction_sides(r)
     if len(np.unique(chain[idx])) < 2: return out
     keep = iface[r["i"]] & iface[r["j"]]; pi, pj, pd = r["i"][keep], r["j"][keep], r["d"][keep]
     sets = {}
@@ -625,7 +672,7 @@ def hotspot_keep(r, record, oracle, keep, soft, rng):
     """(unmasked (nodes,) bool, stats (kept, surface, fallback) float32) for one complex. r: ResidueTable row; record: the
     oracle store record (None -> random oracle, fallback 1, unless the oracle is random already). See the block comment."""
     if oracle not in MASK_ORACLES: raise ValueError(oracle)
-    m = len(r["rsa"]); surface = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA; chain = np.asarray(r["chain"])
+    m = len(r["rsa"]); surface = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA; chain = np.asarray(interaction_sides(r))
     fallback = oracle != "random" and record is None; mode = "random" if oracle == "random" or fallback else oracle
     score = None
     if mode != "random":
@@ -684,7 +731,7 @@ def hotspot_keep2(r, record, oracle, keep, soft, rng, side):
     if side == -1: return np.ones(m, bool), np.zeros(3, np.float32)
     kept, stats = hotspot_keep(r, record, oracle, keep, soft, rng)
     if side == 2: return kept, stats
-    chain = np.asarray(r["chain"]); on = chain == side; surface = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA
+    chain = np.asarray(interaction_sides(r)); on = chain == side; surface = np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA
     out = kept | ~on
     return out, np.array([(kept & on & surface).sum(), (on & surface).sum(), stats[2]], np.float32)
 
@@ -774,7 +821,8 @@ def quartet_classes(nodes):
 def quartet_support(r, active, classes):
     """pairing-rank-v1 core.graph restricted to what the sampler reads: native (m, m) bool = every <= 10 A table pair with
     both endpoints active; oriented surface contacts (ci, cj) with chain[ci] <= chain[cj]; chain codes; classes."""
-    m = len(r["rsa"]); active = np.asarray(active, bool)[:m]; chain = np.asarray(r["chain"])
+    r = cross_contacts(r)
+    m = len(r["rsa"]); active = np.asarray(active, bool)[:m]; chain = np.asarray(interaction_sides(r))
     native = np.zeros((m, m), bool); keep = (r["d"] <= CUTOFF_A) & active[r["i"]] & active[r["j"]]
     i, j = r["i"][keep], r["j"][keep]; native[i, j] = True; native[j, i] = True
     surface = active & (np.nan_to_num(r["rsa"][:, 1], nan=0.0) >= SURFACE_RSA); contact = surface[i] & surface[j]
@@ -838,12 +886,13 @@ def quartet_check(g, q, chemical=False):
 
 def quartet_pools(r, cid, nodes, active):
     """Cached deterministic (general, chemical) pools of one complex (stream [QUARTET_POOL_SALT, crc32(id)]), validated once."""
-    pools = QUARTET_POOLS.get(cid)
+    cache_key = cid if "side" not in r else (cid, np.asarray(r["side"], np.int64).tobytes())
+    pools = QUARTET_POOLS.get(cache_key)
     if pools is None:
         g = quartet_support(r, active, quartet_classes(nodes))
         general, chemical = quartet_pool(g, np.random.default_rng([QUARTET_POOL_SALT, zlib.crc32(cid.encode())]))
         quartet_check(g, general); quartet_check(g, chemical, True)
-        pools = QUARTET_POOLS[cid] = (general, chemical)
+        pools = QUARTET_POOLS[cache_key] = (general, chemical)
     return pools
 
 
@@ -950,8 +999,15 @@ def chain_metadata(pool_tsv):
     out = {}
     with open(pool_tsv) as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
-            cid = row["id"]; uni = chain_uniprot(cid); code = STRATA.get(row["stratum"], -1); role = 0 if code in (0, 1) else -1
-            if code == STRATA["Ab/Ag"]:
+            cid = row["id"]; code = STRATA.get(row["stratum"], -1)
+            if row.get("side_a", "") != "":
+                role = int(row["side_a"]); uni = json.loads(row["uniprots"])
+                if role not in (0, 1) or not isinstance(uni, list) or not uni or any(not isinstance(u, str) for u in uni):
+                    raise ValueError("invalid explicit side role / UniProt guard metadata")
+                uni = tuple(uni)
+            else:
+                uni = chain_uniprot(cid); role = 0 if code in (0, 1) else -1
+            if code == STRATA["Ab/Ag"] and row.get("side_a", "") == "":
                 if uni.count("UNDEFINED") == 1: role = uni.index("UNDEFINED")
                 else: code = -1
             out[cid] = (code, role, row["group"], uni)
@@ -1036,11 +1092,12 @@ def chain_regroup(plans, meta, bucket_of, minimum=CHAIN_ABAG_MIN):
     return new, info
 
 
-def chain_sides(nodes, node_mask, rsa_free, role):
+def chain_sides(nodes, node_mask, rsa_free, role, sides=None):
     """(side A, side B) (B, n) bool masks: real surface residues (free RSA >= SURFACE_RSA) on the A-side chain code role[b]
-    and on the other chain; empty for role -1. nodes (B, n, F) raw graph nodes, backbone table last (chain = column -2)."""
+    and on the other side; empty for role -1. Optional sides (B, n) overrides the legacy physical chain column -2."""
     import jax.numpy as jnp
-    chain = nodes[..., -2]; base = (node_mask > 0) & (rsa_free >= SURFACE_RSA) & (role >= 0)[:, None]
+    chain = nodes[..., -2] if sides is None else sides
+    base = (node_mask > 0) & (rsa_free >= SURFACE_RSA) & (role >= 0)[:, None]
     r = role.astype(chain.dtype)[:, None]
     return base & (chain == r), base & (chain == 1 - r)
 

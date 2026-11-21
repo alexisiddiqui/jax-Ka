@@ -72,18 +72,24 @@ def _scores_one(args):
     root, cid, store_path = args
     from scipy.spatial import cKDTree
     from jaxpropka.topology import load_topology
-    from .gqt_paired_pinder import _read_cif_gz
+    from .gqt_paired_pinder import _read_cif_gz, residue_sides
     store = ProductionStore(Path(store_path)); raw = store.raw(cid); store.close()
     atoms = _read_cif_gz(source(root, f"{PINDER}/entries/{cid}") / "AB.cif.gz")
-    keys = load_topology(atoms, gap_policy="cap", freeze_disulfides=True).keys
+    topology = load_topology(atoms, gap_policy="cap", freeze_disulfides=True); keys = topology.keys
+    sides = residue_sides(topology, source(root, f"{PINDER}/entries/{cid}"))
     heavy = atoms[(atoms.element != "H") & (atoms.element != "D") & ~atoms.hetero]
     chain = heavy.chain_id.astype(str); resid = heavy.res_id; icode = np.char.strip(heavy.ins_code.astype(str))
+    if sides is not None:
+        lookup = {(k.chain, k.number, k.insertion): i for i, k in enumerate(keys)}
+        atom_side = np.asarray([sides[lookup[c, int(r), i]] for c, r, i in zip(chain, resid, icode)])
     trees = {}; scores = []; nearest = []
     for r in raw["query_residue"]:
         key = keys[int(r)]; own = (chain == key.chain) & (resid == key.number) & (icode == key.insertion); partner = chain != key.chain
+        unit = key.chain if sides is None else int(sides[int(r)])
+        if sides is not None: partner = atom_side != unit
         if not own.any(): raise AssertionError((cid, "query residue has no heavy atoms", key))
-        if key.chain not in trees: trees[key.chain] = (cKDTree(heavy.coord[partner]), np.where(partner)[0])
-        tree, index = trees[key.chain]; best = {}
+        if unit not in trees: trees[unit] = (cKDTree(heavy.coord[partner]), np.where(partner)[0])
+        tree, index = trees[unit]; best = {}
         for coord, near in zip(heavy.coord[own], tree.query_ball_point(heavy.coord[own], CUTOFF_A + 1e-3)):
             for h in near:
                 a = index[h]; k = (chain[a], int(resid[a]), icode[a]); d = float(np.linalg.norm(coord - heavy.coord[a]))

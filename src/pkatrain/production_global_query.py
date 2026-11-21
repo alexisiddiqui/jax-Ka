@@ -12,7 +12,7 @@ from .production_inputs import orientation_edges
 CHUNK=32
 
 def allowed(graph,rows):
-    table=graph['global_backbone'];chain=table[:,12]
+    table=graph['global_backbone'];chain=graph.get('residue_side',table[:,12])
     return graph['node_mask'][None,:].astype(bool)&(graph['allow_cross_chain']|(chain[rows,None]==chain[None,:]))
 
 def edge_features(table,rows):

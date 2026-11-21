@@ -182,6 +182,40 @@ def _read_cif_gz(path):
     return pdbx.get_structure(file, model=1, altloc="occupancy", use_author_fields=True, include_bonds=True)
 
 
+def residue_sides(topology, folder):
+    """Explicit partner metadata -> node sides, or None for the legacy chain partition.
+
+    Preserve legacy numeric chain codes whenever partners do not merge chains.
+    Physical-chain features are never rewritten. A merged side must cover every
+    residue; chain names/UniProt ids are not antibody-role evidence.
+    """
+    folder = Path(folder); partners = {}
+    meta = read(folder / "meta.json") if (folder / "meta.json").exists() else {}
+    partners.update(meta.get("partner_is_side", {}))
+    for site in read(folder / "sites.json"):
+        c, p = str(site["chain"]), str(site["partner"])
+        if c in partners and str(partners[c]) != p: raise ValueError("conflicting residue side metadata")
+        partners[c] = p
+    chains = {k.chain for k in topology.keys}; selected = {c: str(partners[c]) for c in chains if c in partners}
+    merged = len(set(selected.values())) < len(selected)
+    if not merged: return None
+    if set(selected) != chains: raise ValueError("merged sides must cover every chain")
+    if set(selected.values()) != {"A", "B"}: raise ValueError("PINDER sides must be A and B")
+    return np.asarray([0 if selected[k.chain] == "A" else 1 for k in topology.keys], np.int16)
+
+
+def free_masks(graph, site, sides=None):
+    """Free residue/site masks by side; None keeps the exact legacy expressions."""
+    if sides is None:
+        return (graph["edge_mask"] & (graph["edge"][..., -1] > 0.5),
+                site["site_edge_mask"] & (site["site_edge"][..., 31] > 0.5))
+    sides = np.asarray(sides)
+    if sides.shape != (len(graph["nodes"]),): raise ValueError("one side code per residue required")
+    sr = site["site_residue"]; sn = site["site_neighbors"]
+    return (graph["edge_mask"] & (sides[:, None] == sides[graph["neighbors"]]),
+            site["site_edge_mask"] & (sides[sr, None] == sides[sr[sn]]))
+
+
 def _initialize_worker(root, selected):
     global _ROOT, _SELECTED
     _ROOT = Path(root); _SELECTED = selected
@@ -216,8 +250,8 @@ def _prepare_one(record):
     site = build_site_graph(topology.backbone, topology.chain_index, nodes, query[:, 0], query[:, 1])
     # For GQT, removing the partner is exactly removal of cross-chain graph edges;
     # every retained node feature is local backbone information.
-    residue_free = graph["edge_mask"] & (graph["edge"][..., -1] > 0.5)
-    site_free = site["site_edge_mask"] & (site["site_edge"][..., 31] > 0.5)
+    sides = residue_sides(topology, src)
+    residue_free, site_free = free_masks(graph, site, sides)
     payload = {**graph, **site,
         "branch_edge_mask": np.stack((graph["edge_mask"], residue_free)),
         "branch_site_edge_mask": np.stack((site["site_edge_mask"], site_free)),
@@ -232,6 +266,7 @@ def _prepare_one(record):
         "n": topology.n_residues, "k": graph["neighbors"].shape[1], "q": len(queries),
         "s": len(site["site_type"]), "sk": site["site_neighbors"].shape[1],
         "q_interface": int(np.sum(interface)), "keys": keys, "sha256": digest(path)}
+    if sides is not None: receipt["residue_side"] = sides.tolist()
     atomic_json(receipt_path, receipt); return receipt
 
 
@@ -380,6 +415,11 @@ def _load_one(raw, row, capacity, norms):
     graph = {name: np.stack((_pad(raw[name], shapes[name]),) * 2) for name in BASE_FIELDS}
     graph["edge_mask"] = _pad(raw["branch_edge_mask"], (2, n, k))
     graph["site_edge_mask"] = _pad(raw["branch_site_edge_mask"], (2, s, sk))
+    sides = raw.get("residue_side", row.get("residue_side"))
+    if sides is not None:
+        sides = np.asarray(sides, np.int32)
+        if sides.shape != (int(row["n"]),): raise ValueError("side metadata does not match graph nodes")
+        graph["residue_side"] = np.stack((_pad(sides, (n,)),) * 2)
     target = _pad(raw["targets"], (2, q)); mask = np.arange(q) < row["q"]
     burial = _pad(raw["w_burial"] / norms["burial"], (q,))
     interface_weight = _pad(raw["w_interface"] / norms["interface"], (q,))

@@ -36,7 +36,7 @@ class DisulfideTable:
         self.sidechains = SidechainTable(root, dataset); self.backbone = BackboneTable(root, dataset); self.slot = SIDECHAIN_ATOMS.index("SG")
         self.verification_sha256 = "disulfide(" + self.sidechains.verification_sha256 + "+" + self.backbone.verification_sha256 + ")"
 
-    def flags(self, cid):
+    def flags(self, cid, sides=None):
         table = self.backbone(cid); side = self.sidechains(cid).reshape(len(table), -1, 4)[:, self.slot]
         n = len(table); bonded = np.zeros(n, bool); own = np.zeros(n, bool); rows = np.flatnonzero(side[:, 3] > 0.5)
         if len(rows) < 2: return bonded, own
@@ -45,7 +45,9 @@ class DisulfideTable:
         y = nn - ca; y = y - (y * x).sum(-1, keepdims=True) * x; y = y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-6)
         sg = ca + np.einsum("nij,nj->ni", np.stack((x, y, np.cross(x, y)), axis=-1), side[rows, :3] * 10)
         d = np.linalg.norm(sg[:, None] - sg[None], axis=-1); np.fill_diagonal(d, np.inf); close = d < SS_CUTOFF
-        same = table[rows, 12][:, None] == table[rows, 12][None]
+        unit = table[:, 12] if sides is None else np.asarray(sides)
+        if unit.shape != (n,): raise ValueError("one side code per disulfide-table residue required")
+        same = unit[rows, None] == unit[rows][None]
         bonded[rows] = close.any(1); own[rows] = (close & same).any(1)
         return bonded, own
 

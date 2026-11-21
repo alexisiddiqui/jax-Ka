@@ -262,10 +262,19 @@ def free_branch(graph, record, n_real, capacity, rsa=True):
     free["neighbors"] = _pad(record["neighbors"], (n, k)).astype(graph["neighbors"].dtype)
     free["edge"] = _pad(record["edge"], (n, k, record["edge"].shape[-1])).astype(graph["edge"].dtype)
     same = record["edge"][..., SAME_CHAIN] > 0.5
+    if "residue_side" in graph:
+        sides = np.asarray(graph["residue_side"][1, :rec_n])
+        same = sides[:, None] == sides[record["neighbors"]]
+        merged = width == NODE_WIDTH or len(np.unique(graph["nodes"][1, :rec_n, -2])) > len(np.unique(sides))
+        if merged and rsa and _first(record, RSA_FIELDS) is not None and not record.get("rsa_side_aware", False):
+            return graph, "side_rsa_unavailable"
     free["edge_mask"] = _pad(record["edge_mask"].astype(bool) & same, (n, k)).astype(graph["edge_mask"].dtype)
     free["switch"] = _pad(record["switch"], (n, k)).astype(graph["switch"].dtype)
     if all(f in record for f in ALT_SITE_FIELDS) and record["site_residue"].shape[0] <= s and record["site_neighbors"].shape[1] <= sk:
         for f in ALT_SITE_FIELDS: free[f] = _pad(record[f], graph[f].shape[1:]).astype(graph[f].dtype)
+    if "residue_side" in graph:
+        side = free["residue_side"]; sr = free["site_residue"]; sn = free["site_neighbors"]
+        free["site_edge_mask"] &= side[sr, None] == side[sr[sn]]
     rsa_alt = _first(record, RSA_FIELDS)
     if rsa and "rsa_residue" in free and rsa_alt is not None:  # anm-edge-v1 E: rsa=False keeps the crystal RSA
         rsa = np.full(free["rsa_residue"].shape, -1.0, np.float32); rsa[:n_real] = np.nan_to_num(rsa_alt.astype(np.float32), nan=-1.0)

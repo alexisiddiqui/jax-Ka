@@ -66,9 +66,15 @@ def build_manifest(root, dataset, policy=PRODUCTION, workers=8):
     if dataset == "pinder":
         ids = [cid for cid in store.ids]
         with ThreadPoolExecutor(workers) as executor: means = dict(zip(ids, executor.map(weights, ids)))
-    for row in read(store_path / "records.json"):
+    stored_records = read(store_path / "records.json")
+    side_mode = any("residue_side" in row for row in stored_records)
+    for row in stored_records:
         record = {"id": row["id"], "split": row["split"], **{d: row[d] for d in DIMS}}
         if "component_id" in row: record["component_id"] = row["component_id"]  # group-macro metrics group by component
+        if side_mode:
+            sides = row.get("residue_side", row.get("chain_codes"))
+            if sides is None: raise ValueError("side-aware pool needs side/chain codes on every record; rebuild its records")
+            record["residue_side"] = sides
         if row["split"] == "train":
             if row["id"] not in pool: raise AssertionError((row["id"], f"training record not in {pool_path.name}"))
             record["min_fraction"] = float(pool[row["id"]]["min_fraction"])
@@ -172,7 +178,8 @@ class _Source:
     def _cys(self, graph, raw, cid, n, mask, paired):
         if self.disulfides is None: return graph, mask
         from .production_gate import bonded_queries
-        bonded, own = self.disulfides.flags(cid)
+        side = graph["residue_side"][0, :len(raw["nodes"])] if paired and "residue_side" in graph else None
+        bonded, own = self.disulfides.flags(cid, sides=side) if side is not None else self.disulfides.flags(cid)
         graph["disulfide"] = np.stack((_pad(bonded, (n,)), _pad(own, (n,)))).astype(np.float32) if paired else _pad(bonded, (n,)).astype(np.float32)
         if self.drop_bonded_cys: mask = mask & ~_pad(bonded_queries(raw, bonded), mask.shape)
         return graph, mask
