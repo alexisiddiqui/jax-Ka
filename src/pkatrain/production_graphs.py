@@ -63,6 +63,7 @@ SOURCE_RUNTIME = "/home/coulson/oc/lina4225/_runtime/jax-Ka/pkabench"  # absolut
 PKPDB = "pretraining/pkpdb-full-v1"
 PKPDB_STRUCTURES = "pretraining/pkpdb-v1/structures"
 PINDER = "pretraining/pinder-pkai-v1"
+PINDER_FV = "pretraining/pinder-pkai-fv-v1/labels-v3"
 PINDER_COHORT = "training/ogqt-pinder-factorial-v1/cohort.json"
 GRAPH_FIELDS = ("nodes", "node_mask", "neighbors", "edge", "edge_mask", "switch", "query_residue", "query_group")
 SITE_FIELDS = ("site_residue", "site_type", "site_mask", "site_neighbors", "site_edge", "site_edge_mask", "site_switch",
@@ -98,6 +99,10 @@ def _tsv(path):
 
 def source(root, rel):
     """root/rel, or root/overlay/rel when the dataset image lacks it."""
+    prefix = PINDER + "/entries/"
+    if str(rel).startswith(prefix):
+        fv = Path(root) / PINDER_FV / "entries" / str(rel)[len(prefix):]
+        if (fv / "sites.json").exists() or (fv / "AB.cif.gz").exists(): return fv
     path = Path(root) / rel
     if path.exists(): return path
     overlay = Path(root) / OVERLAY / rel

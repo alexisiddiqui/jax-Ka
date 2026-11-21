@@ -81,7 +81,10 @@ def _scores_one(args):
     chain = heavy.chain_id.astype(str); resid = heavy.res_id; icode = np.char.strip(heavy.ins_code.astype(str))
     if sides is not None:
         lookup = {(k.chain, k.number, k.insertion): i for i, k in enumerate(keys)}
-        atom_side = np.asarray([sides[lookup[c, int(r), i]] for c, r, i in zip(chain, resid, icode)])
+        node = np.asarray([lookup.get((c, int(r), i), -1) for c, r, i in zip(chain, resid, icode)], np.int64)
+        keep = node >= 0; heavy = heavy[keep]; node = node[keep]
+        chain = chain[keep]; resid = resid[keep]; icode = icode[keep]
+        atom_side = np.asarray(sides)[node]
     trees = {}; scores = []; nearest = []
     for r in raw["query_residue"]:
         key = keys[int(r)]; own = (chain == key.chain) & (resid == key.number) & (icode == key.insertion); partner = chain != key.chain

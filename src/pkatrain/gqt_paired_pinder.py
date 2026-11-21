@@ -178,6 +178,15 @@ def register(root):
 
 
 def _read_cif_gz(path):
+    path = Path(path)
+    if not path.exists() and path.name == "AB.cif.gz":
+        # Fv labels-v3 keeps its immutable geometry in the step-1 directory.
+        # Curated releases carry a local copy, so they never need this fallback.
+        meta = json.loads((path.parent / "meta.json").read_text())
+        original = Path(meta["source_structure"])
+        from pkabench.runtime import digest
+        if digest(original) != meta["source_structure_sha256"]: raise ValueError("Fv source structure differs from label provenance")
+        path = original
     with gzip.open(path, "rt") as stream: file = pdbx.CIFFile.read(stream)
     return pdbx.get_structure(file, model=1, altloc="occupancy", use_author_fields=True, include_bonds=True)
 
@@ -223,7 +232,8 @@ def _initialize_worker(root, selected):
 
 def _prepare_one(record):
     root = _ROOT; cid = record["id"]; split = record["split"]
-    src = source(root) / "entries" / cid; out = experiment_root(root) / "graphs" / cid
+    from .production_graphs import source as entry_source, PINDER
+    src = entry_source(root, f"{PINDER}/entries/{cid}"); out = experiment_root(root) / "graphs" / cid
     path = out / "graph.npz"; receipt_path = out / "receipt.json"
     if receipt_path.exists():
         receipt = read(receipt_path)

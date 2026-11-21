@@ -1010,13 +1010,18 @@ def chain_metadata(pool_tsv):
             if code == STRATA["Ab/Ag"] and row.get("side_a", "") == "":
                 if uni.count("UNDEFINED") == 1: role = uni.index("UNDEFINED")
                 else: code = -1
-            out[cid] = (code, role, row["group"], uni)
+            group = frozenset(json.loads(row["source_groups"])) if row.get("source_groups") else row["group"]
+            out[cid] = (code, role, group, uni)
     return out
 
 
 def chain_guard(m1, m2):
     """None if the complexes may be crossed, else the skip reason ('group' or 'uniprot')."""
-    if m1[2] == m2[2]: return "group"
+    if isinstance(m1[2], frozenset) or isinstance(m2[2], frozenset):
+        g1 = m1[2] if isinstance(m1[2], frozenset) else {m1[2]}
+        g2 = m2[2] if isinstance(m2[2], frozenset) else {m2[2]}
+        if g1 & g2: return "group"
+    elif m1[2] == m2[2]: return "group"
     shared = (set(m1[3]) & set(m2[3])) - {"UNDEFINED"}
     return "uniprot" if shared else None
 
