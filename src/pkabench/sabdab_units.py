@@ -7,6 +7,7 @@ become an extra protein residue. This module never invents coordinates.
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import json
 
@@ -18,22 +19,43 @@ from .runtime import config_hash
 PREPARATION_POLICY = 'sabdab-native-ab-ag-v1'
 
 
+@lru_cache(maxsize=2)
+def _packed_store(path, manifest_sha256):
+    from pathlib import Path
+    from .runtime import digest
+    from pkatrain.augmentation_store import AugmentationStore
+    if digest(Path(path) / 'manifest.json') != manifest_sha256:
+        raise ValueError('Prepared SAbDab store manifest changed')
+    return AugmentationStore(path)
+
+
 def load_prepared(unit):
-    """Verify immutable pilot inputs and recover their canonical residue order."""
+    """Verify packed production or directory pilot inputs and canonical order."""
     import gzip
+    import io
     from pathlib import Path
     from biotite.structure.io import pdbx
     from jaxpropka.topology import load_topology
     from .runtime import digest
-    entry = Path(unit['entry'])
-    for name, field in [('AB.cif.gz', 'cif_sha256'), ('structure.json', 'structure_sha256')]:
-        if digest(entry / name) != unit[field]:
-            raise ValueError('Prepared SAbDab input changed: ' + str(entry / name))
-    meta = json.loads((entry / 'structure.json').read_text())
+    if unit.get('prepared_format') == 'sabdab-packed-native-v1':
+        store = _packed_store(unit['prepared_store'], unit['prepared_manifest_sha256'])
+        if store.by_id[unit['unit_id']]['sha256'] != unit['prepared_frame_sha256']:
+            raise ValueError('Prepared SAbDab frame identity changed')
+        frame = store.raw(unit['unit_id']); meta = frame['metadata']['structure']
+        if meta['native_coordinate_sha256'] != unit['native_coordinate_sha256']:
+            raise ValueError('Prepared SAbDab native coordinate context changed')
+        file = pdbx.CIFFile.read(io.StringIO(frame['arrays']['canonical_cif'].tobytes().decode()))
+        atoms = pdbx.get_structure(file, model=1, altloc='occupancy', use_author_fields=True, include_bonds=True)
+    else:
+        entry = Path(unit['entry'])
+        for name, field in [('AB.cif.gz', 'cif_sha256'), ('structure.json', 'structure_sha256')]:
+            if digest(entry / name) != unit[field]:
+                raise ValueError('Prepared SAbDab input changed: ' + str(entry / name))
+        meta = json.loads((entry / 'structure.json').read_text())
+        with gzip.open(entry / 'AB.cif.gz', 'rt') as stream:
+            atoms = pdbx.get_structure(pdbx.CIFFile.read(stream), model=1, use_author_fields=True)
     if unit['source'] != 'sabdab' or unit['unit_id'] != 'sabdab:' + meta['instance']:
         raise ValueError('Prepared SAbDab source identity differs from inventory')
-    with gzip.open(entry / 'AB.cif.gz', 'rt') as stream:
-        atoms = pdbx.get_structure(pdbx.CIFFile.read(stream), model=1, use_author_fields=True)
     topology = load_topology(atoms, gap_policy='cap', freeze_disulfides=True)
     keys = [(k.chain, k.number, k.insertion) for k in topology.keys]
     if keys != [(r['chain'], r['number'], r['insertion']) for r in meta['residue_map']]:
@@ -50,6 +72,24 @@ def surface_inventory(path):
     from pathlib import Path
     from .runtime import digest
     path = Path(path); data = json.loads(path.read_text()); units = []
+    if data.get('format') == 'sabdab-native-surface-inventory-v1':
+        selected = data['surface_units']; seen = set()
+        for item in selected:
+            if item['dataset'] != 'sabdab' or item['state'] not in ('A', 'B', 'AB') or item['id'] in seen:
+                raise ValueError('Invalid or duplicate packed SAbDab surface unit')
+            if item['id'] != 'sabdab/' + item['cid'] + '/' + item['state']:
+                raise ValueError('Packed SAbDab surface identity differs')
+            canonical = item['canonical_residue_ids']
+            if len(canonical) != item['n'] or not canonical or canonical != sorted(set(canonical)):
+                raise ValueError('Invalid packed SAbDab canonical residue mapping')
+            if item['prepared_unit']['unit_id'] != 'sabdab:' + item['cid']:
+                raise ValueError('Packed surface prepared context differs')
+            expected = {'train': 'train', 'test': 'val'}[item['native_source_split']]
+            if item['split'] != expected:
+                raise ValueError('Packed surface role contradicts published split')
+            seen.add(item['id'])
+        return selected, dict(inventory_sha256=digest(path), source='SAbDab published antigen-aware native v7',
+            unit_policy=PREPARATION_POLICY, source_inventory=str(path))
     if data.get('format') != 'sabdab-native-annotation-pilot-v1':
         raise ValueError('Unknown SAbDab native inventory')
     seen = set()

@@ -1088,3 +1088,138 @@ explicit source-aware training recipe (including any required auxiliary
 tables), and the independent novel-test registry freeze. Alternative views
 additionally require qualified donor receipts. This stage did not run model
 training, GPU jobs, MaSIF annotation, a full release transfer, or a commit.
+
+## SAbDab-only MaSIF build
+
+The subsequent approved build resumes MaSIF for the final SAbDab membership
+only. Its runtime root is `_runtime/sabdab-v7-masif-build-v1`. There are 4,719
+native complexes (4,146 train, 573 validation) and 9,438 required biological
+partner surfaces. Six existing pilot surfaces passed an exact comparison of
+their exported preparation PDB bytes against the packed native contexts;
+9,432 surfaces require new work. Reuse preserves the descriptor arrays and
+records both the original frame and the new native-context reference.
+
+`sabdab_units.load_prepared` now supports manifest- and frame-pinned packed
+preparations alongside the existing pilot directory format. The new versioned
+surface inventory records canonical residue selections, biological sides,
+source split, operational group and prepared-frame identity without creating
+a permanent per-complex preparation tree. The annotation entrypoint accepts
+explicit `--surface-states A,B`; the original pilot defaults are retained.
+
+The resource cap is two separate one-A40 jobs on comp1400, each reserving
+eight CPUs and 16 GiB. Thus two A40s and 32 CPUs remain available to other
+work. No surface, electrostatics, MATLAB or patch preparation runs there.
+CPU producers use comp0651/comp0652 and small generalaccess allocations.
+Each AMD node can host twenty normal workers in an 80-CPU/160-GiB job and
+one large-surface worker in a 16-CPU/32-GiB job. Additional CPU reservations
+for the large workers provide memory under the existing 2-GiB-per-CPU guard.
+Comp0650 is avoided because its idle CPUs have little unallocated RAM.
+
+Ten packed-input/export regression cases passed in the CPU preflight. Eight
+qualification/selection cases additionally check context and role changes,
+GPU-reference disagreement, invalid canonical maps, nonfinite fields and
+empty descriptors. A 32-surface paired canary includes four surfaces above
+1,024 residues. The remaining shards are submitted automatically only after
+the canary qualifies. Its successful outputs are included in the final
+release, rather than recomputed. There are 82 large surfaces overall; the
+remaining 78 are divided between two memory-reserved workers.
+
+`benchmarks/sabdab_v7_masif_build.py` freezes inventories, verifies pilot
+reuse and qualifies the resulting frames. Final qualification checks source
+and scientific pins, mesh and descriptor fields, exact canonical selection,
+and the GPU versus TensorFlow reference for every surface. It streams original
+compressed frames into bounded 2-GiB shards, verifies all frames again, and
+loads every complete Ab/Ag assembly with `MaSIFStore` before publishing the
+inactive release. Undeclared missing or invalid frames prevent publication;
+diagnosed feature holds explicitly exclude both biological partners from the
+MaSIF reader while retaining their original pKAI pool membership. A completed
+full-build qualification attempt stops the two GPU consumers, including on
+failure; a failed canary has a separate dependent GPU cleanup job.
+
+The runtime `plan.json` pins the cohort and shard inventories; `jobs.json`
+records submitted jobs and script hashes. `status.py` reads bounded worker
+metadata and GPU heartbeats into `status.json`. The expected publication
+markers are `canary-qualification.json`, `full-qualification.json` and
+`release/manifest.json`. The original incomplete full-build receipt is retained;
+after targeted recovery, `recovery-v1/qualification.json` and
+`recovery-v1/completion.json` record the final decision. Their successful status
+must be checked before reporting completion. This build does not annotate bound AB, apo,
+predicted-apo or ANM surfaces, change pKAI labels, alter training membership,
+or activate a production recipe.
+
+### Targeted surface recovery
+
+The initial full build generated 9,410 of 9,438 requested surfaces. Its 28
+failures were diagnosed separately in
+`_runtime/sabdab-v7-masif-build-v1/recovery-v1`; successful bulk surfaces are
+not recomputed. Eighteen inputs have small native side-chain gaps that make
+the original MaSIF hydrogen-bond orientation calculation undefined. Two
+additional inputs exceed the existing PDB2PQR heavy-atom repair limit, and
+eight initially fail meshing, coverage or original-paper patch geometry.
+
+The small-gap recovery uses the same PARSE/noopt PDB2PQR completion already
+used by the electrostatics pipeline, before surface calculation. It does not
+relax PDB2PQR's 10% repair limit. The completed input retains every observed
+heavy-atom PDB line and coordinate, original atom serials, residue identities,
+chain segmentation and native connectivity records. Only missing CCD atoms
+are inserted. Independent checks enforce the original atom/coordinate set,
+CCD identities, new heavy-bond lengths and absence of gross new overlaps.
+Hydrogens are subsequently handled by the original Reduce pipeline; the
+completion-coordinate guarantee does not remove Reduce's previously declared
+side-chain/protonation behaviour.
+
+Completed feature inputs carry the explicit per-record policy
+`terminal-oxt-parse-repair-mesh-coverage-v3`, together with native and completed
+PDB bytes and their hashes. They do not replace the observed native
+preparation or change the frozen pKAI labels or query masks. The existing
+`terminal-oxt-mesh-coverage-v2` policy remains attached to ordinary native
+inputs. The rule is based on diagnosed input completeness, independently of
+source split, teacher values or model performance.
+
+Numerical recovery keeps MSMS probe and density settings and atom radii
+unchanged. Bounded deterministic atom-order retries are followed, where
+necessary, by rigid rotations of the sampling coordinates; the mesh is
+transformed back before hydrogen-bond features or electrostatics are read.
+Every rigid transform must be a proper rotation, retain atom/radius identity,
+and recover native input coordinates within 1e-7 Å. The original shape and
+coverage checks still apply. The existing raw-MSMS remesh fallback is replayed
+without changing the original MATLAB formulas. These operations introduce
+neither a new protein conformation nor zero-filled chemical features.
+
+Recovery uses one A40 and eight CPUs on comp1400, with preparation on AMD
+nodes. The first pass recovered 19 surfaces. A second pass recovered five of
+its seven remaining numerical failures. The final regression suite passed 28 checks,
+including proper-rotation versus reflection and native-coordinate drift.
+Inputs that still fail the declared limits are feature-held as complete
+assemblies: neither an orphan partner nor fabricated values enter the reader.
+This does not change the pKAI training pool. The release manifest and coverage
+table explicitly distinguish verified packed frames from full-pool coverage.
+
+A subprocess timeout-reporting defect was also corrected: the wrapper drained
+closed pipes a second time, masking an MSMS timeout as `Invalid file object`.
+Timeouts now retain their original exception, with a regression that runs and
+terminates a real child process. This changes failure reporting, not successful
+surface features. The retained recovery evidence records two 120-second MSMS
+attempts for the unresolved `6zcz` antibody surface.
+
+Final qualification passed with explicit holds on 24 November 2026. Recovery
+added 24 surfaces; the paired release contains 9,430 surfaces for 4,715 complete
+complexes: 4,142 training and all 573 validation complexes. Eighteen surfaces
+carry the checked completion profile and 9,412 carry the original native
+profile. The four training complexes held from MaSIF are `1xcq_B_A` and
+`7lfa_B_D` (heavy-atom repair limit), `6zcz_H_L` (bounded MSMS timeouts), and
+`8tfn_H_L` (unchanged mesh-coverage check). Both partners of each held complex
+are absent from the release index; pKAI membership and labels are retained.
+
+The release has eight bounded binary shards and five metadata files: 13 files,
+15,311,272,428 compressed payload bytes, and 15,362,613,761 total reader bytes.
+All 9,430 frames passed independent streaming verification. Every covered
+complex passed the actual paired `MaSIFStore` reader; all four held complexes
+were rejected. Final qualification took 814 seconds on four CPUs on comp0651.
+The catalogue, native-preparation manifest and pool-membership hashes still
+match their frozen source pins. All build GPU allocations have ended.
+
+The final evidence is pinned by `recovery-v1/stage-receipt.json`, alongside
+`completion.json`, `qualification.json`, `feature-holds.json` and the immutable
+`release/manifest.json`. The cache is qualified but inactive. No model training,
+Isambard transfer, source-pool activation or new commit was performed here.

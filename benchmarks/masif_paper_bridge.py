@@ -47,12 +47,15 @@ def setup_surface(runtime):
                                        ' stderr='+str(err)[-2000:]+' stdout='+str(out)[-1000:])
                 return out,err
             except subprocess.TimeoutExpired:
-                self.kill();original.communicate(self);raise
+                # subprocess.run() drains the pipes after catching this error.
+                # Draining here as well closes them before that second call and
+                # masks the timeout with an "Invalid file object" exception.
+                self.kill();self.wait();raise
     subprocess.Popen=TextPopen
     os.environ.setdefault('PDB2XYZRN','/bin/false')
 
 
-def component_mesh(pdb,compute_msms):
+def component_mesh(pdb,compute_msms,recovery=None):
     from triangulation.xyzrn import output_pdb_as_xyzrn
     from input_output.read_msms import read_msms
     from default_config.global_vars import msms_bin
@@ -67,17 +70,25 @@ def component_mesh(pdb,compute_msms):
     graph=csr_matrix((np.ones(int(keep.sum()),np.int8),(distances.row[keep],distances.col[keep])),shape=(len(xyz),len(xyz)))
     count,labels=connected_components(graph,directed=False)
     if count==1:
-        v,f,n,names,_=compute_msms(str(pdb),protonate=True)
+        if recovery:
+            from masif_native_recovery import retry_msms
+            v,f,n,names=retry_msms(lines,msms_bin,read_msms,pdb.parent/'retry-component-0',**recovery)
+        else:v,f,n,names,_=compute_msms(str(pdb),protonate=True)
         return v,f,n,names,[len(xyz)],np.zeros(len(v),np.int32)
     vertices=[];faces=[];normals=[];names=[];components=[];counts=[];offset=0
     for component in range(count):
         selected=np.flatnonzero(labels==component);counts.append(len(selected))
         prefix=pdb.parent/('component-'+str(component));spherefile=Path(str(prefix)+'.xyzrn')
         spherefile.write_text('\n'.join(lines[int(i)] for i in selected)+'\n')
-        result=subprocess.run([msms_bin,'-density','3.0','-hdensity','3.0','-probe','1.5',
-            '-if',str(spherefile),'-of',str(prefix),'-af',str(prefix)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1800)
-        if result.returncode:raise RuntimeError('MSMS component failed: '+str(result.stderr)[-1500:])
-        v,f,n,ids=read_msms(str(prefix));vertices.append(v);faces.append(f+offset);normals.append(n);names.extend(ids)
+        if recovery:
+            from masif_native_recovery import retry_msms
+            v,f,n,ids=retry_msms([lines[int(i)] for i in selected],msms_bin,read_msms,prefix,**recovery)
+        else:
+            result=subprocess.run([msms_bin,'-density','3.0','-hdensity','3.0','-probe','1.5',
+                '-if',str(spherefile),'-of',str(prefix),'-af',str(prefix)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1800)
+            if result.returncode:raise RuntimeError('MSMS component failed: '+str(result.stderr)[-1500:])
+            v,f,n,ids=read_msms(str(prefix))
+        vertices.append(v);faces.append(f+offset);normals.append(n);names.extend(ids)
         offset+=len(v);components.append(np.full(len(v),component,np.int32))
     return np.concatenate(vertices),np.concatenate(faces),np.concatenate(normals),names,counts,np.concatenate(components)
 
@@ -129,20 +140,28 @@ def surface(job,runtime):
         protonate(job['input'],str(work/'protonated.pdb'))
         chains=''.join(sorted({line[21] for line in (work/'protonated.pdb').read_text().splitlines() if line.startswith('ATOM')}))
         pdb=work/'unit.pdb';extractPDB(str(work/'protonated.pdb'),str(pdb),chains);times['hydrogenation_s']=time.time()-t
-        stage='surface';t=time.time();v,f,n,names,counts,components=component_mesh(pdb,computeMSMS)
+        recovery_records=[];recovery=None
+        if job.get('msms_recovery_attempts'):
+            recovery=dict(attempts=int(job['msms_recovery_attempts']),timeout=int(job['msms_command_timeout_s']),records=recovery_records)
+            recovery['start_attempt']=int(job.get('msms_recovery_start_attempt',0))
+        stage='surface';t=time.time();v,f,n,names,counts,components=component_mesh(pdb,computeMSMS,recovery)
         hb=computeCharges(str(pdb.with_suffix('')),v,names);hydro=computeHydrophobicity(names)
         stage='mesh_quality'
         atoms=np.array([[float(line[k:k+8]) for k in (30,38,46)] for line in pdb.read_text().splitlines()
                         if line.startswith('ATOM') and line[76:78].strip() not in ('H','D')])
-        mesh=fix_mesh(pymesh.form_mesh(v,f),1.)
         mesh_path='paper-cleanup';mesh_retry_error=None
-        try:
-            vertices,faces,cleanup=clean_mesh(mesh.vertices,mesh.faces)
-            coverage=validate_coverage(v,vertices,atoms)
-        except ValueError as error:
+        if job.get('force_mesh_fallback'):
+            mesh_retry_error='explicit replay of the existing raw-MSMS remesh fallback'
+        else:
+            mesh=fix_mesh(pymesh.form_mesh(v,f),1.)
+            try:
+                vertices,faces,cleanup=clean_mesh(mesh.vertices,mesh.faces)
+                coverage=validate_coverage(v,vertices,atoms)
+            except ValueError as error:mesh_retry_error=str(error)
+        if mesh_retry_error is not None:
             # The paper outer-hull step can discard almost the entire molecule.
             # Retry from raw MSMS without that operation; validate the result.
-            mesh_retry_error=str(error);mesh_path='msms-remesh-without-outer-hull'
+            mesh_path='msms-remesh-without-outer-hull'
             mesh=pymesh.form_mesh(v,f);mesh,_=pymesh.remove_duplicated_vertices(mesh,.001)
             mesh,_=pymesh.split_long_edges(mesh,1.)
             for iteration in range(10):
@@ -178,6 +197,10 @@ def surface(job,runtime):
             molecular_component_atoms=counts,represented_molecular_components=represented,
             ply_coordinate_rounding_max_A=float(displacement.max()),
             surface_residues=int(len(np.unique(owner))),apbs_input=(work/'unit.in').read_text(),wall_s=time.time()-started)
+        if recovery_records:result['msms_atom_order_recovery']=recovery_records
+        if job.get('native_completion'):
+            from masif_native_recovery import REPAIRED_SURFACE_POLICY
+            result.update(surface_policy=REPAIRED_SURFACE_POLICY,native_completion=job['native_completion'])
     except Exception as exc:
         result=dict(status='failed',id=job['id'],stage=stage,timings=times,error=type(exc).__name__+': '+str(exc),
                     traceback=traceback.format_exc()[-3000:],wall_s=time.time()-started)

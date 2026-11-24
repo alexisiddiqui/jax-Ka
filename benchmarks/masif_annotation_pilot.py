@@ -314,6 +314,10 @@ def main():
     p.add_argument('--pkpdb-abag-inventory',type=Path,help='pinned pKPDB Ab/Ag assembly inventory; all chains of each partner stay together')
     p.add_argument('--native-unit-inventory',type=Path,help='source-pinned pKPDB recovery units, including intact antibody-only assemblies')
     p.add_argument('--sabdab-native-inventory',type=Path,help='pinned native SAbDab assemblies; joint Ab, joint Ag and bound surfaces')
+    p.add_argument('--surface-states',default=None,help='SAbDab states, e.g. A,B; default retains all inventory states')
+    p.add_argument('--msms-recovery-attempts',type=int,default=0,help='bounded retries with identical atom spheres in different orders')
+    p.add_argument('--msms-command-timeout',type=int,default=120)
+    p.add_argument('--force-mesh-fallback',action='store_true',help='replay the existing coverage-checked raw-MSMS remesh path')
     p.add_argument('--runtime',type=Path,required=True);p.add_argument('--masif',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--workers',type=int,default=8);p.add_argument('--smoke',action='store_true')
     p.add_argument('--checkpoint',type=Path,required=True,help='validated TensorFlow checkpoint prefix')
@@ -332,6 +336,8 @@ def main():
     p.add_argument('--only-id',action='append',help='explicit unit IDs; repeat for a non-probability integration panel')
     p.add_argument('--cohort-file',type=Path,help='source-pinned native training-chain cohort for this node')
     args=p.parse_args();cpus=int(os.environ['SLURM_CPUS_PER_TASK']);require_compute(threads=cpus,allow_comp1400=True)
+    if not 0<=args.msms_recovery_attempts<=5 or not 30<=args.msms_command_timeout<=7200:
+        raise ValueError('Invalid bounded MSMS recovery settings')
     from masif_surface_quality import SURFACE_POLICY
     args.surface_policy=SURFACE_POLICY if args.preprocessing=='paper' else None
     if sum(bool(x) for x in [args.coordinates,args.v5_antibody_root,args.pkpdb_abag_inventory,args.native_unit_inventory,args.sabdab_native_inventory])!=1:
@@ -363,6 +369,11 @@ def main():
     if args.sabdab_native_inventory:
         from pkabench.sabdab_units import surface_inventory
         units,manifest=surface_inventory(args.sabdab_native_inventory)
+        if args.surface_states:
+            states=args.surface_states.split(',')
+            if not states or len(states)!=len(set(states)) or not set(states)<={'A','B','AB'}:
+                raise ValueError('Invalid SAbDab surface states')
+            units=[u for u in units if u['state'] in states]
         units=[u for u in units if args.split=='all' or u['split']==args.split]
         coordinate_sha=manifest['inventory_sha256']
     elif args.native_unit_inventory:
@@ -407,6 +418,11 @@ def main():
         inference_backend='jax-gpu' if args.gpu_python or args.gpu_spool else 'tensorflow-cpu',
         all_molecular_components=args.all_components,external_command_timeout_s=args.external_command_timeout)
     sample_metadata.update(cohort_metadata)
+    if args.msms_recovery_attempts or any(item.get('surface_completion') for item in sample):
+        sample_metadata['builder_sha256']['masif_native_recovery.py']=digest(Path(__file__).with_name('masif_native_recovery.py'))
+    if args.msms_recovery_attempts or args.force_mesh_fallback:
+        sample_metadata['numerical_recovery']=dict(msms_attempts=args.msms_recovery_attempts,
+            msms_timeout_s=args.msms_command_timeout,force_existing_mesh_fallback=args.force_mesh_fallback)
     sample_path=args.output/'sample.json'
     if sample_path.exists():
         if json.loads(sample_path.read_text())!=sample_metadata:raise ValueError('resume cohort/configuration differs')

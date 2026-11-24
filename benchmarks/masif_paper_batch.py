@@ -78,6 +78,10 @@ def worker(task):
                     root=temporary/f'{i:04d}';root.mkdir();t=time.monotonic()
                     try:
                         info=export_native(args.runtime,item,root/'input.pdb',surface_policy=args.surface_policy)
+                        if item.get('surface_completion'):
+                            from masif_native_recovery import apply_completion
+                            completion,_=apply_completion(item['surface_completion'],root/'input.pdb')
+                            info.update(native_pdb_sha256=info['pdb_sha256'],pdb_sha256=digest(root/'input.pdb'),native_completion=completion)
                         info['source_export_s']=time.monotonic()-t
                         item=dict(item,selection_n=item['n'],n=info['actual_residues'],size_is_metadata_estimate=False)
                         job=dict(id=item['id'],input=f'/audit/{i:04d}/input.pdb',work=f'/audit/{i:04d}',host_work=str(root),
@@ -85,6 +89,12 @@ def worker(task):
                             canonical_residue_ids=info['canonical_residue_ids'],paper_runtime_sha256=args.paper_runtime_sha256,
                             surface_policy=args.surface_policy,external_command_timeout_s=getattr(args,'external_command_timeout',1800))
                         jobs.append(job);by_id[item['id']]=(item,root,info)
+                        if info.get('native_completion'):job['native_completion']=info['native_completion']
+                        if getattr(args,'msms_recovery_attempts',0):
+                            job.update(msms_recovery_attempts=args.msms_recovery_attempts,msms_command_timeout_s=args.msms_command_timeout)
+                            if item.get('msms_recovery_start_attempt'):
+                                job['msms_recovery_start_attempt']=item['msms_recovery_start_attempt']
+                        if getattr(args,'force_mesh_fallback',False):job['force_mesh_fallback']=True
                     except Exception as exc:records.append(dict(item,status='failed',stage='source_export',error=str(exc),traceback=traceback.format_exc()[-2000:]))
                 atomic_json(temporary/'jobs.json',jobs)
                 if jobs:
@@ -114,8 +124,15 @@ def worker(task):
                         if receipt['status']=='complete':
                             if receipt['preprocessing_profile']!=PROFILE or receipt['paper_runtime_sha256']!=args.paper_runtime_sha256 or receipt['checkpoint_sha256']!=args.checkpoint_sha256:
                                 raise ValueError('paper output provenance differs from release')
-                            if receipt.get('surface_policy')!=args.surface_policy:raise ValueError('surface preparation policy differs from release')
+                            from masif_native_recovery import REPAIRED_SURFACE_POLICY
+                            expected_policy=REPAIRED_SURFACE_POLICY if item.get('surface_completion') else args.surface_policy
+                            if receipt.get('surface_policy')!=expected_policy:raise ValueError('surface preparation policy differs from release')
+                            if receipt.get('native_completion')!=info.get('native_completion'):
+                                raise ValueError('Native completion provenance differs from actual exported input')
                             with np.load(root/'features.npz',allow_pickle=False) as data:arrays={k:data[k] for k in data.files}
+                            if item.get('surface_completion'):
+                                from masif_native_recovery import completion_frame
+                                arrays.update(completion_frame(item['surface_completion'])['arrays'])
                             t=time.monotonic();row=writer.add(rid,dict(item,receipt=receipt,source=info),arrays,summary=item)
                             record.update(compressed_bytes=row['bytes'],raw_bytes=row['raw_bytes'],pack_s=time.monotonic()-t)
                         records.append(record)
