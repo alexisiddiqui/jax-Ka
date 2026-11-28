@@ -686,7 +686,8 @@ class AuxEngine:
                 total = total + quartet_weight * quartet[0]
             chained = None
             if chain_weight and "edge" in residue:  # quartet-rank-v2: unmasked free-branch embeddings, gradient into the encoder
-                side_a, side_b = production_residue.chain_sides(graphs["nodes"][:, 1], graphs["node_mask"][:, 1], graphs["rsa_residue"][:, 1], chain_batch[0])
+                side_a, side_b = production_residue.chain_sides(graphs["nodes"][:, 1], graphs["node_mask"][:, 1], graphs["rsa_residue"][:, 1], chain_batch[0],
+                    sides=graphs["residue_side"][:, 1] if "residue_side" in graphs else None)
                 chained = production_residue.chain_quartet_terms(p, residue["z"][:, 1], side_a, side_b, chain_batch[1], valid, chain_tau, chain_k)
                 total = total + chain_weight * chained[0]
             if decoys and "edge" in residue:  # decoy-rank-v1; the aux tuple gains (re-typed, in-batch) margin losses

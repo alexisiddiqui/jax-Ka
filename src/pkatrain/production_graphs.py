@@ -63,6 +63,7 @@ SOURCE_RUNTIME = "/home/coulson/oc/lina4225/_runtime/jax-Ka/pkabench"  # absolut
 PKPDB = "pretraining/pkpdb-full-v1"
 PKPDB_STRUCTURES = "pretraining/pkpdb-v1/structures"
 PINDER = "pretraining/pinder-pkai-v1"
+PINDER_FV = "pretraining/pinder-pkai-fv-v1/labels-v3"
 PINDER_COHORT = "training/ogqt-pinder-factorial-v1/cohort.json"
 GRAPH_FIELDS = ("nodes", "node_mask", "neighbors", "edge", "edge_mask", "switch", "query_residue", "query_group")
 SITE_FIELDS = ("site_residue", "site_type", "site_mask", "site_neighbors", "site_edge", "site_edge_mask", "site_switch",
@@ -98,6 +99,10 @@ def _tsv(path):
 
 def source(root, rel):
     """root/rel, or root/overlay/rel when the dataset image lacks it."""
+    prefix = PINDER + "/entries/"
+    if str(rel).startswith(prefix):
+        fv = Path(root) / PINDER_FV / "entries" / str(rel)[len(prefix):]
+        if (fv / "sites.json").exists() or (fv / "AB.cif.gz").exists(): return fv
     path = Path(root) / rel
     if path.exists(): return path
     overlay = Path(root) / OVERLAY / rel
@@ -215,7 +220,7 @@ def _pinder_one(root, cid, split):
     from jaxpropka.parameters import GROUPS
     from jaxpropka.topology import load_topology
     from pkanet.graph import geometry
-    from .gqt_paired_pinder import _paired_rows, _read_cif_gz
+    from .gqt_paired_pinder import _paired_rows, _read_cif_gz, residue_sides, free_masks
     from .site_graph_data import build_site_graph
     src = source(root, f"{PINDER}/entries/{cid}")
     topology = load_topology(_read_cif_gz(src / "AB.cif.gz"), gap_policy="cap", freeze_disulfides=True)
@@ -235,14 +240,16 @@ def _pinder_one(root, cid, split):
     if not queries or not any(interface): return None, {"reason": "no graph-mapped paired interface sites"}
     query = np.asarray(queries, np.int32); graph.update(query_residue=query[:, 0], query_group=query[:, 1])
     site = build_site_graph(topology.backbone, topology.chain_index, nodes, query[:, 0], query[:, 1])
-    residue_free = graph["edge_mask"] & (graph["edge"][..., -1] > 0.5)
-    site_free = site["site_edge_mask"] & (site["site_edge"][..., 31] > 0.5)
+    sides = residue_sides(topology, src)
+    residue_free, site_free = free_masks(graph, site, sides)
     graph.update(site, branch_edge_mask=np.stack((graph["edge_mask"], residue_free)),
         branch_site_edge_mask=np.stack((site["site_edge_mask"], site_free)),
         targets=np.asarray(targets, np.float32).T, w_burial=np.asarray(burial, np.float32),
         w_interface=np.asarray(interface_weight, np.float32), interface=np.asarray(interface, bool),
         partner_distance_A=np.asarray(distance, np.float32), rsa_free=np.asarray(rsa, np.float32))
-    return graph, {"q_interface": int(np.sum(interface))}
+    chain_codes = np.unique([k.chain for k in topology.keys], return_inverse=True)[1]
+    return graph, {"q_interface": int(np.sum(interface)), "chain_codes": chain_codes.tolist(),
+                   **({"residue_side": sides.tolist()} if sides is not None else {})}
 
 
 # ---------------------------------------------------------------- benchmark validation (graph_data.prepare)
