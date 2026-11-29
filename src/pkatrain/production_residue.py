@@ -195,7 +195,7 @@ def sample_pairs(r, rng, size=PAIRS):
     return aa.astype(np.int32), bb.astype(np.int32), pair_targets(r, aa, bb), np.ones(size, np.float32)
 
 
-def attach(graph, table, cid, n, sample, visits, decoy=False, within=False, mask=None, quartets=0):
+def attach(graph, table, cid, n, sample, visits, decoy=False, within=False, mask=None, quartets=0, topk_cap=0):
     """Add rsa_residue (2, n: bound, free; NaN -> -1) and, for training sources, edge_a / edge_b / edge_target / edge_weight
     (2, P, both branches identical) to a PINDER paired graph. decoy (decoy-rank-v1): also the re-typed decoy fields
     decoy_idx / decoy_type / decoy_mask (2, DECOY_SLOTS) and decoy_valid (2,) from retype(), drawn from their own RNG
@@ -206,7 +206,8 @@ def attach(graph, table, cid, n, sample, visits, decoy=False, within=False, mask
     float32 (kept, surface, fallback) from hotspot_keep(), own RNG stream [MASK_SALT, crc32(id), visit]. hotspot-mask-v2:
     mask = (store, oracle, keep, soft, sides, prob) with (sides, prob) != (both, 1) -> hotspot_fields2() + mask_side (2,) int32.
     quartets (quartet-rank-v1): count Q > 0 adds quartet_idx (2, Q, 4) int32 / quartet_mask (2, Q) float32 (quartet_fields on the
-    free branch's node types and node_mask), visit stream [QUARTET_SALT, crc32(id), visit]; 0 (default) attaches nothing."""
+    free branch's node types and node_mask), visit stream [QUARTET_SALT, crc32(id), visit]; 0 (default) attaches nothing.
+    topk_cap > 0 adds TOPK_FIELDS on its own visit stream, with padding masked; 0 attaches no spectral fields."""
     r = table.row(cid)
     if "side" in r:
         side = np.zeros(n, np.int32); side[:len(r["rsa"])] = r["side"]
@@ -240,7 +241,187 @@ def attach(graph, table, cid, n, sample, visits, decoy=False, within=False, mask
             idx, qm = quartet_fields(r, cid, graph["nodes"][1, :m], active, int(quartets),
                                      np.random.default_rng([QUARTET_SALT, zlib.crc32(cid.encode()), visits[cid]]))
             graph["quartet_idx"] = np.stack((idx, idx)); graph["quartet_mask"] = np.stack((qm, qm))
+        if topk_cap:
+            active = graph["node_mask"][1, :len(r["rsa"])] > 0
+            fields = topk_grid(r, active, int(topk_cap), np.random.default_rng([TOPK_SALT, zlib.crc32(cid.encode()), visits[cid]]))
+            for name, value in zip(TOPK_FIELDS, fields): graph[name] = np.stack((value, value))
     return graph
+
+
+# Target-only spectral matching. Independent sampling stream; no fields or work
+# at weight zero. Interaction sides, rather than physical chains, define the grid.
+TOPK_SALT = 45989
+TOPK_FIELDS = ("topk_a", "topk_b", "topk_mask", "topk_crystal")
+TOPK_SLOT = 24  # after residue quartet 10:13, chain quartet 13:23 and quartet distill 23 (production_train.DISTILL_SLOT)
+
+
+def topk_grid(r, active, cap, rng):
+    """Capped cross-side surface grid and the existing within dRSA target.
+
+    Include active dRSA-positive residues first (even below the surface RSA
+    threshold), sampling these if over cap, then fill from other surface rows.
+    Padded indices are zero with a false pair mask. H+L share a side.
+    """
+    if cap < 1: raise ValueError("edge top-k cap must be positive")
+    side = interaction_sides(r); surface = (np.nan_to_num(r["rsa"][:, 1], nan=0.) >= SURFACE_RSA) & np.asarray(active, bool)
+    codes = np.unique(side[np.asarray(active, bool)])
+    a = np.zeros(cap, np.int32); b = a.copy(); mask = np.zeros((cap, cap), bool)
+    if len(codes) != 2: return a, b, mask, np.zeros((cap, cap), np.float32)
+    drsa = np.clip(np.nan_to_num(r["rsa"][:, 1] - r["rsa"][:, 0], nan=0.), 0., 1.)
+    chosen = []
+    for code in codes:
+        positive = np.flatnonzero((drsa > 0) & np.asarray(active, bool) & (side == code))
+        if len(positive) > cap:
+            idx = rng.choice(positive, cap, replace=False)
+        else:
+            rest = np.flatnonzero(surface & (side == code) & (drsa <= 0))
+            fill = min(cap - len(positive), len(rest))
+            extra = rng.choice(rest, fill, replace=False) if len(rest) > fill else rest
+            idx = np.concatenate((positive, extra))
+        chosen.append(np.sort(idx))
+    na, nb = map(len, chosen); a[:na] = chosen[0]; b[:nb] = chosen[1]; mask[:na, :nb] = True
+    target = pair_targets(r, np.repeat(a, cap), np.tile(b, cap)).reshape(cap, cap)
+    target = target * np.minimum(drsa[a, None], drsa[b][None, :])
+    return a, b, mask, np.where(mask, target, 0.).astype(np.float32)
+
+
+def topk_double_centre(prediction, target, mask):
+    """Remove additive row/column terms on valid entries; empty rows stay zero.
+
+    Production grids are Cartesian rectangles, where ordinary double centring
+    is exact. For masks with holes use the masked additive least-squares
+    projection: a single row/column-mean subtraction is not invariant there.
+    The batch-level conditional avoids running that fallback on padded grids.
+    """
+    import jax
+    import jax.numpy as jnp
+    dtype = jnp.result_type(prediction, target, jnp.float32)
+    prediction = jnp.asarray(prediction, dtype); target = jnp.asarray(target, dtype)
+    m = mask.astype(bool); s = jnp.where(m, prediction, 0.); t = jnp.where(m, target, 0.)
+    rows = jnp.sum(m, axis=-1); cols = jnp.sum(m, axis=-2)
+    count = jnp.maximum(jnp.sum(m, axis=(-2, -1), keepdims=True), 1)
+    rectangular = jnp.all(m == ((rows > 0)[..., :, None] & (cols > 0)[..., None, :]))
+
+    def rectangle(_):
+        def centre(x):
+            r = jnp.sum(x, axis=-1, keepdims=True) / jnp.maximum(rows[..., :, None], 1)
+            c = jnp.sum(x, axis=-2, keepdims=True) / jnp.maximum(cols[..., None, :], 1)
+            return jnp.where(m, x - r - c + jnp.sum(x, axis=(-2, -1), keepdims=True) / count, 0.)
+        return centre(s), centre(t)
+
+    def holes(_):
+        na, nb = m.shape[-2:]; dtype = s.dtype
+        diag_a = jnp.eye(na, dtype=dtype) * rows[..., :, None]
+        diag_b = jnp.eye(nb, dtype=dtype) * cols[..., :, None]
+        normal = jnp.concatenate((jnp.concatenate((diag_a, m.astype(dtype)), axis=-1),
+                                  jnp.concatenate((jnp.swapaxes(m, -2, -1).astype(dtype), diag_b), axis=-1)), axis=-2)
+        inverse = jax.lax.stop_gradient(jnp.linalg.pinv(normal, rtol=1e-6, hermitian=True))
+        x = jnp.stack((s, t), axis=-1)
+        rhs = jnp.concatenate((jnp.sum(x, axis=-2), jnp.sum(x, axis=-3)), axis=-2)
+        coefficients = inverse @ rhs
+        centred = jnp.where(m[..., None], x - coefficients[..., :na, None, :] - coefficients[..., None, na:, :], 0.)
+        return centred[..., 0], centred[..., 1]
+
+    return jax.lax.cond(rectangular, rectangle, holes, operand=None)
+
+
+def topk_energy_loss(prediction, target, mask, valid, k=4, centre="global"):
+    """Target-only top-k singular subspace energy, averaged over usable complexes.
+
+    Global centring retains the historical mask mean, energy floor and numerical
+    null-vector handling. Double centring removes additive row/column terms and
+    skips zero targets or rank < k. Its scale-invariant quotient extends to loss
+    1 at zero prediction energy. Signed centring instead matches D(S) to the
+    rank-k reconstruction D_k(T), with a signed inner product normalised by
+    ||G(S)|| ||D_k(T)||; it penalises marginal energy relative to positively
+    aligned interactions. The centred target and its SVD are detached.
+    Returns (loss, fraction of valid complexes covered).
+    """
+    import jax
+    import jax.numpy as jnp
+    if k < 1: raise ValueError("edge top-k k must be positive")
+    if centre not in ("global", "double", "signed"): raise ValueError(centre)
+    target = jax.lax.stop_gradient(target)
+    if centre in ("double", "signed"):
+        mask = mask.astype(bool)
+        finite = jnp.all(jnp.isfinite(target) | ~mask.astype(bool), axis=(-2, -1))
+        target = jnp.where(finite[:, None, None], target, 0.)
+        if centre == "signed":
+            count = jnp.maximum(jnp.sum(mask, axis=(-2, -1), keepdims=True), 1)
+            masked = jnp.where(mask, prediction, 0.)
+            global_prediction = jnp.where(mask, masked - jnp.sum(masked, axis=(-2, -1), keepdims=True) / count, 0.)
+        prediction, target = topk_double_centre(prediction, target, mask)
+        # The masked least-squares branch jointly solves two right-hand sides.
+        # Detach here as well, so degenerate target SVDs never enter the AD graph.
+        target = jax.lax.stop_gradient(target)
+        def double_one(s, t, m, ok, g=None):
+            count = jnp.sum(m); u, sigma, vh = jnp.linalg.svd(t, full_matrices=False)
+            threshold = jnp.maximum(sigma[0] * 1e-6, 1e-8)
+            rank = jnp.sum(sigma > threshold); kk = min(int(k), t.shape[0], t.shape[1])
+            if centre == "signed":
+                truncated = (u[:, :kk] * sigma[:kk]) @ vh[:kk]
+                energy = jnp.sum(jnp.square(g)); target_energy = jnp.sum(jnp.square(sigma[:kk]))
+                denominator = jnp.sqrt(jnp.where(energy > 0, energy, 1.)) * jnp.sqrt(jnp.where(target_energy > 0, target_energy, 1.))
+                cosine = jnp.where(energy > 0, jnp.sum(s * truncated) / denominator, 0.)
+                loss = 1. - jnp.clip(cosine, -1., 1.)  # bound roundoff at exact alignment
+            else:
+                projection = u[:, :kk].T @ s @ vh[:kk].T
+                energy = jnp.sum(jnp.square(s))
+                loss = 1. - jnp.sum(jnp.square(projection)) / jnp.where(energy > 0, energy, 1.)
+            usable = ok.astype(bool) & (count > 1) & (jnp.sum(jnp.square(t)) > 1e-12 * jnp.maximum(count, 1)) & (rank >= k)
+            return jnp.where(usable, loss, 0.), usable
+        if centre == "signed":
+            loss, usable = jax.vmap(double_one)(prediction, target, mask, valid.astype(bool) & finite, global_prediction)
+        else:
+            loss, usable = jax.vmap(double_one)(prediction, target, mask, valid.astype(bool) & finite)
+        return jnp.sum(loss) / jnp.maximum(jnp.sum(usable), 1), jnp.sum(usable) / jnp.maximum(jnp.sum(valid), 1)
+    # Keep the historical global path, including its energy floor and null-vector
+    # handling, exactly as it was before the double-centring option.
+    def one(s, t, m, ok):
+        m = m.astype(bool); count = jnp.sum(m); denom = jnp.maximum(count, 1)
+        s = jnp.where(m, s, 0.); t = jnp.where(m, t, 0.)
+        mean_s = jnp.sum(s) / denom; s = jnp.where(m, s - mean_s, 0.)
+        mean_t = jnp.sum(t) / denom
+        t = jnp.where(m, t - mean_t, 0.)
+        variance_t = jnp.sum(jnp.square(t))
+        u, sigma, vh = jnp.linalg.svd(t, full_matrices=False)
+        kk = min(int(k), t.shape[0], t.shape[1]); keep = sigma[:kk] > jnp.maximum(sigma[0] * 1e-6, 1e-8)
+        projection = (u[:, :kk].T @ s @ vh[:kk].T) * (keep[:, None] & keep[None, :])
+        energy = jnp.sum(jnp.square(s)); captured = jnp.sum(jnp.square(projection))
+        loss = 1. - captured / jnp.maximum(energy, 1e-8 * denom)
+        usable = ok.astype(bool) & (count > 1) & (variance_t > 1e-12 * denom) & jnp.any(keep)
+        return jnp.where(usable, loss, 0.), usable
+    loss, usable = jax.vmap(one)(prediction, target, mask, valid)
+    return jnp.sum(loss) / jnp.maximum(jnp.sum(usable), 1), jnp.sum(usable) / jnp.maximum(jnp.sum(valid), 1)
+
+
+def topk_terms(p, free, bound, a, b, mask, crystal, valid, target="crystal", k=4, centre="global"):
+    """Unmasked free logits vs crystal dRSA target or detached bound logits."""
+    import jax
+    import jax.numpy as jnp
+    def grids(z):
+        cap = a.shape[-1]
+        return jax.vmap(lambda zz, aa, bb: pair_logits(p, zz, jnp.repeat(aa, cap), jnp.tile(bb, cap)).reshape(cap, cap))(z, a, b)
+    if target not in ("crystal", "bound"): raise ValueError(target)
+    t = crystal if target == "crystal" else grids(bound)
+    return topk_energy_loss(grids(free), t, mask, valid, k, centre)
+
+
+def topk_provenance(weight, target, k, cap, centre="global"):
+    if not weight: return {}
+    return {"edge_topk": dict(weight=float(weight), target=target, k=int(k), cap=int(cap), centre=centre, salt=TOPK_SALT,
+        embeddings="unmasked free branch, full encoder gradient; independent of hotspot masking",
+        grid="active dRSA>0 residues first (subsample if over cap), then other RSA_free>=0.1 residues; own per-visit RNG; H+L together",
+        target_definition="soft(d)*min(dRSA) from within target" if target == "crystal" else "stop_gradient(bound pair logits)",
+        loss=("1 - ||U_centre(T)^T centre(S_free) V_centre(T)||_F^2 / max(||centre(S_free)||_F^2, 1e-8 * real_pairs); target-only SVD, numerical null vectors excluded" if centre == "global" else
+              "1 - ||U_D(T)^T D(S_free) V_D(T)||_F^2 / ||D(S_free)||_F^2; target-only SVD, rank >= k required; zero prediction energy extends to loss 1" if centre == "double" else
+              "1 - <D(S_free), D_k(T)> / (||G(S_free)||_F * ||D_k(T)||_F); centre=signed; detached rank-k double-centred target; zero global prediction energy extends to loss 1; cosine clipped to [-1,1] for roundoff"),
+        skips=("empty or constant target; masked padding and invalid batch lanes; mean over usable complexes" if centre == "global" else
+               "numerically zero double-centred target or rank < k; masked padding and invalid batch lanes; mean over usable complexes" if centre == "double" else
+               "centre=signed: numerically zero double-centred target or rank < k; nonfinite targets, masked padding and invalid batch lanes; mean over usable complexes"),
+        centring=("masked global mean (historical path)" if centre == "global" else
+                  "masked row and column means plus grand mean on rectangular grids; additive least-squares projection for masks with holes; zero prediction has finite loss 1"),
+        history=["pinder_edge_topk_loss", "pinder_edge_topk_covered"])}
 
 
 # ---------------------------------------------------------------- decoy partners (decoy-rank-v1, 2026-10-29)

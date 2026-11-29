@@ -254,8 +254,10 @@ class _Source:
         if len(self.residues.row(cid)["rsa"]) != self.by_id[cid]["n"]: raise AssertionError((cid, "residue table does not match the store"))
         hotspot = getattr(self, "hotspot", None)
         quartets = getattr(self, "quartet_count", 0)
-        if quartets:  # quartet-rank-v1
-            graph = attach(graph, self.residues, cid, n, self.sample_edges, self._visits, self.decoy_retype, self.within_sample, hotspot, quartets=quartets)
+        topk = getattr(self, "edge_topk_cap", 0)
+        if quartets or topk:
+            graph = attach(graph, self.residues, cid, n, self.sample_edges, self._visits, self.decoy_retype, self.within_sample, hotspot,
+                           quartets=quartets, **({"topk_cap": topk} if topk else {}))
         else:
             graph = attach(graph, self.residues, cid, n, self.sample_edges, self._visits, self.decoy_retype, self.within_sample) if hotspot is None else \
                 attach(graph, self.residues, cid, n, self.sample_edges, self._visits, self.decoy_retype, self.within_sample, hotspot)
