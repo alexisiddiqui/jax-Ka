@@ -298,15 +298,16 @@ def free_branch(graph, record, n_real, capacity, rsa=True, *, biological_side=No
     free["edge"] = _pad(record["edge"], (n, k, record["edge"].shape[-1])).astype(graph["edge"].dtype)
     same = record["edge"][..., SAME_CHAIN] > 0.5
     sides = None
-    if biological_side is not None:
+    if biological_side is not None:  # AFDB native-scope views: explicit biological sides
         sides=np.asarray(biological_side,np.int8)
         if sides.shape!=(n_real,) or not set(sides.tolist())<={0,1}:raise ValueError('Invalid native biological-side map for augmentation')
         if "residue_side" in graph and not np.array_equal(sides,graph['residue_side'][1,:rec_n]):
             raise ValueError('Native and graph biological sides disagree')
-    elif "residue_side" in graph:
+    elif "residue_side" in graph:  # whole-Fv units: interaction sides from the graph
         sides = np.asarray(graph["residue_side"][1, :rec_n])
     if sides is not None:
         same = sides[:, None] == sides[record["neighbors"]]
+    if "residue_side" in graph:
         merged = width == NODE_WIDTH or len(np.unique(graph["nodes"][1, :rec_n, -2])) > len(np.unique(sides))
         if merged and rsa and _first(record, RSA_FIELDS) is not None and not record.get("rsa_side_aware", False):
             return graph, "side_rsa_unavailable"
@@ -314,7 +315,7 @@ def free_branch(graph, record, n_real, capacity, rsa=True, *, biological_side=No
     free["switch"] = _pad(record["switch"], (n, k)).astype(graph["switch"].dtype)
     if all(f in record for f in ALT_SITE_FIELDS) and record["site_residue"].shape[0] <= s and record["site_neighbors"].shape[1] <= sk:
         for f in ALT_SITE_FIELDS: free[f] = _pad(record[f], graph[f].shape[1:]).astype(graph[f].dtype)
-        if sides is not None:
+        if biological_side is not None:
             site_side=sides[record['site_residue']]
             site_free=record['site_edge_mask'].astype(bool)&(site_side[record['site_neighbors']]==site_side[:,None])
             free['site_edge_mask']=_pad(site_free,(s,sk)).astype(graph['site_edge_mask'].dtype)
