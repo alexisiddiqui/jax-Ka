@@ -21,7 +21,7 @@ from .augmentation_store import AugmentationStore
 from .loading import BucketPolicy, LoaderConfig, PRODUCTION_BOUNDS
 
 VARIANT = 'relations-4-1-allres-cut15'
-ARMS = {'control': (0., 0.), 'q03': (.3, 0.), 'qc': (.3, .15), 'conly': (0., .15)}
+ARMS = {'control': (0., 0.), 'nodrsa': (0., 0.), 'q03': (.3, 0.), 'qc': (.3, .15), 'conly': (0., .15)}
 
 
 def read(path):
@@ -247,7 +247,7 @@ class BoundedStore:
 
 class MixedPaired(pl.AuxPinderSource):
     """A real mixed batch, padded once; auxiliary tables dispatch by source."""
-    def __init__(self,pool,training=True,quartets=0,batch=16):
+    def __init__(self,pool,training=True,quartets=0,batch=16,within='drsa'):
         self.sources={s:pl.source_from_manifest(pool.manifests[s],config=LoaderConfig(workers=1),fraction=.5)
                       for s in pool.paired}
         for source in self.sources.values(): source.store=BoundedStore(source.store)
@@ -258,7 +258,7 @@ class MixedPaired(pl.AuxPinderSource):
         self.norms=pl.normalization({'records':list(pool.rows.values())},.5)
         self.pool=ThreadPoolExecutor(max_workers=int(os.environ.get('PKATRAIN_LOADER_WORKERS','4')))
         self.spread=True; self.sample_edges=training; self._visits={}; self.decoy_retype=False
-        self.within_sample='drsa' if training else False; self.strata=None; self.alt=None; self.quartet_count=quartets
+        self.within_sample=within if training else False; self.strata=None; self.alt=None; self.quartet_count=quartets
         self.drop_bonded_cys=training
         backbone={};residues={};disulfides={};contact={};oracles={}
         from .production_inputs import BackboneTable
@@ -295,6 +295,12 @@ class MixedPaired(pl.AuxPinderSource):
     def close(self):
         self.pool.shutdown(wait=True)
         for s in self.sources.values(): s.close()
+
+
+# nodrsa (2026-11-29): control weights with unweighted distance within targets (baseline
+# for the dRSA within-target weighting on the v7 pool).
+DISTANCE_WITHIN={'nodrsa'}
+def within_target(arm): return 'distance' if arm in DISTANCE_WITHIN else 'drsa'
 
 
 def model(seed,arm):
@@ -371,6 +377,7 @@ def train(args):
     protocol=dict(pool_config_sha256=digest(args.pool_config),pool=pool.config,arm=args.arm,seed=args.seed,
         recipe='50-asym50-w064',parameters=pt.parameter_count(p),epochs=EPOCHS,patience=PATIENCE,
         training_bucket_policy=pool.policy.to_json(),
+        **({'within_target':'distance'} if args.arm in DISTANCE_WITHIN else {}),
         validation='regular v7 operational only; legacy783 diagnostic-only',code_sha256=digest(__file__))
     if (out/'protocol.json').exists() and read(out/'protocol.json')!=protocol: raise ValueError('resume protocol changed')
     atomic_json(out/'protocol.json',protocol)
@@ -378,7 +385,7 @@ def train(args):
     if history: p,state,_=load_checkpoint(out/'checkpoints'/f"epoch-{history[-1]['epoch']:03d}",(p,state))
     best=min(history,key=lambda h:h['validation']['selection']) if history else None
     stale=history[-1]['stale'] if history else 0
-    source=MixedPaired(pool,True,128 if ARMS[args.arm][0] else 0);pk=pk_source(pool,True)
+    source=MixedPaired(pool,True,128 if ARMS[args.arm][0] else 0,within=within_target(args.arm));pk=pk_source(pool,True)
     try:
         for epoch in range(len(history)+1,EPOCHS+1):
             if stale>=PATIENCE:break

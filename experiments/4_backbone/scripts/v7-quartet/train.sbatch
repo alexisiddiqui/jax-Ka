@@ -24,7 +24,7 @@ export PYTHONPATH=$CODE/src GQT_PARAMETER_SCALING=1 PYTHONDONTWRITEBYTECODE=1 PY
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PKATRAIN_LOADER_WORKERS=15 PKATRAIN_PREFETCH_DEPTH=4
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 POOL_CONFIG=${POOL_CONFIG:-$BUNDLE/config/pool-v7-native-v1.json}
-ARM=${ARM:?Set ARM to control, q03, qc, or conly};SEED=${SEED:?Set SEED to 17, 29, or 43}
+ARM=${ARM:?Set ARM to control, nodrsa, q03, qc, or conly};SEED=${SEED:?Set SEED to 17, 29, or 43}
 "$JAXKA_REPO/.venv/bin/python" "$CODE/experiments/4_backbone/scripts/v7-quartet/preflight.py" --pool-config "$POOL_CONFIG" --reuse-inventory "$BUNDLE/isambard-reuse-inventory.json"
 POOL_NAME=$("$JAXKA_REPO/.venv/bin/python" -c 'import json,sys;print(json.load(open(sys.argv[1]))["name"])' "$POOL_CONFIG")
 RUN=$POOL_NAME-50-asym50-$ARM-w064-s$SEED

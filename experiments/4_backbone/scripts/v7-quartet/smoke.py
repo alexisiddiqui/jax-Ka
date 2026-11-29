@@ -17,7 +17,7 @@ if a.skip_sabdab_hotspot_smoke_only:
  entry=pool.config['sources']['sabdab']
  entry.pop('hotspot',None);entry.pop('extra_hotspot',None);entry['require_hotspot']=False
 else:pool.check_hotspots()
-source=v7.MixedPaired(pool,True,128 if qw else 0);pk=v7.pk_source(pool,True)
+source=v7.MixedPaired(pool,True,128 if qw else 0,within=v7.within_target(a.arm));pk=v7.pk_source(pool,True)
 p,engine,_,_=v7.model(17,a.arm);state=engine.optimizer.init(p)
 result=dict(arm=a.arm,parameters=v7.pt.parameter_count(p),steps=[],native_sources=['pinder','pkpdb','sabdab'],training_run=False,pool_config_sha256=digest(a.pool_config),
             sabdab_hotspot_check='DISABLED FOR COULSON SMOKE ONLY; legacy random fallback' if a.skip_sabdab_hotspot_smoke_only else 'native PeSTo required')
