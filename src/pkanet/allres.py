@@ -116,10 +116,15 @@ def backbone_table(backbone, chain):
     return np.concatenate((np.asarray(backbone, np.float32).reshape(len(chain), 12), chain[:, None], seq[:, None]), axis=1).astype(np.float32)
 
 
-def state_graph(graph, state):
-    """Bound: unchanged. Free: residue-graph edges between chains masked (edge column 19 is the same-chain flag)."""
+def state_graph(graph, state, sides=None):
+    """Bound unchanged; free isolated by optional per-node sides, otherwise physical chains."""
     if state == "bound": return graph
     if state != "free": raise ValueError("state must be bound or free")
+    if sides is not None:
+        sides = jnp.asarray(sides)
+        if sides.shape != graph["node_mask"].shape: raise ValueError("one side code per residue required")
+        return {**graph, "residue_side": sides,
+                "edge_mask": graph["edge_mask"] & (sides[:, None] == sides[graph["neighbors"]])}
     return {**graph, "edge_mask": graph["edge_mask"] & (graph["edge"][..., 19] > 0.5)}
 
 

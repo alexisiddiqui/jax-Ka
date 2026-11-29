@@ -182,8 +182,8 @@ def dense_bias(graph,bias,far):
     return jnp.broadcast_to(far,(n,n,far.shape[0])).at[rows,nb].add(delta)
 
 def pair_mask(graph):
-    """Real residue pairs; cross-chain only if the graph has a cross-chain edge (free branch: chain-isolated)."""
-    nb=graph['neighbors'];chain=graph['position_chain'];cross=chain[:,None]!=chain[None,:]
+    """Real pairs; cross-side only if a cross-side edge is present; legacy chains by default."""
+    nb=graph['neighbors'];chain=graph.get('residue_side',graph['position_chain']);cross=chain[:,None]!=chain[None,:]
     allow=jnp.any(graph['edge_mask']&(chain[:,None]!=chain[nb]))
     real=graph['node_mask'].astype(bool)
     return real[:,None]&real[None,:]&(allow|~cross)
