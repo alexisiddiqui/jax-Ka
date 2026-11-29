@@ -1,0 +1,70 @@
+{
+  "profile_version": "hardtest-profile-v1",
+  "declared_before_feasibility": "2026-11-28",
+  "candidate_source": "current_SAbDab_summary_external_post_snapshot",
+  "snapshot_cutoff_rule": "Metadata-derived snapshot boundary = maximum SABDABupdate over all 16,415 pinned v0.3.0 entries (20261008); inferred from the actual snapshot, not asserted to be a separately documented author cutoff. No deposition-date prefilter; initial RCSB release must be later.",
+  "release_date_rule": "initial PDB release strictly after cutoff; unknown dates ineligible",
+  "methods": [
+    "XRAY",
+    "EM"
+  ],
+  "resolution_max_angstrom": 3.5,
+  "cohort": "retained_protein_or_peptide_antigen",
+  "reference_scope": [
+    "all SAbDab2 ML v0.3.0 train and test instances, every antibody type and apo/holo status",
+    "all PINDER and pKPDB v7 train and validation units, independent of qualification/repair",
+    "all augmentation donor structures for these units including AF v7 views and apo stores"
+  ],
+  "antigen": {
+    "max_identity_strictly_less_than": 0.4,
+    "minimum_coverage": 0.5,
+    "coverage_denominator": "either chain (conservative: reject if at least half of either chain aligns)",
+    "aligner": "installed MMseqs2 exhaustive-search, protein search, sensitivity 7.5, min-seq-id 0.3, -c 0, --max-seqs 1000000, alignment mode 3, sequence identity mode 0, E-value 1000000; retain hits with max(qcov,tcov)>=0.5",
+    "reference_chains": "every protein chain, antibody chains included; expected and observed sequences when available",
+    "all_candidate_antigen_chains_must_pass": true
+  },
+  "antibody": {
+    "numbering": "IMGT, ANARCI from _runtime/envs/anarci-v1; insertion-code order preserved",
+    "concatenated_CDR_max_identity_strictly_less_than": 0.7,
+    "CDRH3_max_identity_strictly_less_than": 0.8,
+    "identity": "matches at shared IMGT positions / sum of per-CDR longer nongap lengths; H3 uses longer H3 length; paired H+L compared to same verified reference pair; VHH uses H CDRs against VHH and all reference heavy chains",
+    "CDR_intervals_inclusive": [
+      [
+        27,
+        38
+      ],
+      [
+        56,
+        65
+      ],
+      [
+        105,
+        117
+      ]
+    ],
+    "missing_or_unsupported_reference_comparison": "unassessed_not_eligible"
+  },
+  "joint_eligibility": "both antigen and antibody conditions must hold; unassessed/ambiguous excluded",
+  "within_test_clusters": "connected components of any antigen identity>=0.4 at >=0.5 coverage of either chain OR CDR identity>=0.7 OR CDRH3 identity>=0.8; same aligners and identity definitions; bootstrap by component",
+  "feasibility_grid_only": {
+    "antigen_identity": [
+      0.3,
+      0.4,
+      0.5
+    ],
+    "CDR_identity": [
+      0.6,
+      0.7,
+      0.8
+    ],
+    "CDRH3_identity_fixed": 0.8
+  },
+  "freeze_requires": {
+    "qualifying_complexes": 100,
+    "clusters": 40
+  },
+  "relax_rules_to_fill_quota": false,
+  "repair_variant": "do not apply run38 repair; identical repaired development/test pipeline required later",
+  "evaluation": "no model selection or model performance inspection permitted",
+  "snapshot_cutoff": "2026-10-08"
+}
