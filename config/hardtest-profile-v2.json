@@ -1,0 +1,84 @@
+{
+  "antibody": {
+    "CDRH3_max_identity_strictly_less_than": 0.8,
+    "CDR_intervals_inclusive": [
+      [
+        27,
+        38
+      ],
+      [
+        56,
+        65
+      ],
+      [
+        105,
+        117
+      ]
+    ],
+    "concatenated_CDR_max_identity_strictly_less_than": 0.7,
+    "identity": "matches at shared IMGT positions / sum of per-CDR longer nongap lengths; H3 uses longer H3 length; paired H+L compared to same verified reference pair; VHH uses H CDRs against VHH and all reference heavy chains",
+    "missing_or_unsupported_reference_comparison": "unassessed_not_eligible",
+    "numbering": "IMGT, ANARCI from _runtime/envs/anarci-v1; insertion-code order preserved"
+  },
+  "antigen": {
+    "aligned_residues_definition": "nongap residue pairs; identity = exact matching pairs / alignment columns including gaps",
+    "aligner": "MMseqs2 installed; all hits: max-seqs/max-accept/max-rejected 1000000, min identity 0.3, no coverage filter, sensitivity 7.5, exhaustive-search, E-value 1000000, alignment-mode 3, backtrace; verify copied candidate spike-ins before feasibility; retain full alignments and recompute exact identity/coverage",
+    "all_candidate_antigen_chains_must_pass": true,
+    "coverage_denominator": "candidate >=50%, or reference >=50% only when reference length >=30",
+    "max_identity_strictly_less_than": 0.4,
+    "minimum_aligned_residues": 20,
+    "minimum_coverage": 0.5,
+    "peptide_exception": {
+      "candidate_length_less_than": 30,
+      "minimum_aligned_residues": 8,
+      "minimum_candidate_coverage": 0.5
+    },
+    "reference_chains": "every protein chain, antibody chains included; expected and observed sequences when available"
+  },
+  "candidate_source": [
+    "nested operational validation (573 qualifying published-test complexes)",
+    "run39 post-snapshot external candidates"
+  ],
+  "cohort": "retained_protein_or_peptide_antigen",
+  "declared_before_feasibility": "2026-11-28T16:21:17.995430+00:00",
+  "evaluation": "no model selection or model performance inspection permitted",
+  "feasibility_grid_only": {
+    "CDRH3_identity_fixed": 0.8,
+    "CDR_identity": [
+      0.6,
+      0.7,
+      0.8
+    ],
+    "antigen_identity": [
+      0.3,
+      0.4,
+      0.5
+    ]
+  },
+  "freeze_requires": {
+    "external-strict_minimum": null,
+    "nested-strict_clusters": 40,
+    "nested-strict_complexes": 100
+  },
+  "joint_eligibility": "both antigen and antibody conditions must hold; unassessed/ambiguous excluded",
+  "methods": [
+    "XRAY",
+    "EM"
+  ],
+  "profile_version": "hardtest-profile-v2",
+  "reference_scope": {
+    "external-strict": "full unchanged run39 train plus validation reference inventory",
+    "nested-strict": [
+      "all published SAbDab train instances regardless of qualification",
+      "v7 train PINDER/pKPDB units and augmentation donors; conservative supersets explicitly recorded"
+    ]
+  },
+  "relax_rules_to_fill_quota": false,
+  "release_date_rule": "initial PDB release strictly after cutoff; unknown dates ineligible",
+  "repair_variant": "do not apply run38 repair; identical repaired development/test pipeline required later",
+  "resolution_max_angstrom": 3.5,
+  "search_sanity": "Separate search with candidate antigens copied into reference; every spike-in must recover >=95% candidate coverage and >=99% identity; stop and report on failure, before feasibility counts.",
+  "snapshot_cutoff": "2026-10-08",
+  "snapshot_cutoff_rule": "Metadata-derived snapshot boundary = maximum SABDABupdate over all 16,415 pinned v0.3.0 entries (20261008); inferred from the actual snapshot, not asserted to be a separately documented author cutoff. No deposition-date prefilter; initial RCSB release must be later.",
+  "within_test_clusters": "Within each set, connected components of any profile-v2 antigen, CDR, or H3 threshold violation; antigen edges symmetrized by testing both orientations; cluster bootstrap by component"
+}

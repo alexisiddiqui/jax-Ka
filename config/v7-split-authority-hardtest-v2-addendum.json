@@ -1,0 +1,8 @@
+{
+  "authority": "Explicit user decision in BRIEF-v7-hardtest-v2.md (2026-11-28, user approved)",
+  "date": "2026-11-28",
+  "evaluation": "No model evaluation; freeze status, when gated, frozen_not_evaluated",
+  "external-strict": "Novel against train and validation; retained separately and included in union.",
+  "nested-strict": "Nested subset of operational v7 validation; validation membership unchanged. Novelty against training only. Not an independent validation-exclusive holdout.",
+  "supersedes": "config/v7-split-authority-v2.json hard_test.carve_from_sabdab_published_test requires_component_removal_from_validation_before_freeze"
+}
