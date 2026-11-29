@@ -343,7 +343,8 @@ class AuxEngine:
                  residue_burial=False, residue_edge_weight=0.0, residue_burial_siamese=False, decoy_retype_weight=0.0, decoy_batch_weight=0.0,
                  within_weight=0.0, swap_weight=0.0, swap_mode="class", hotspot_mask=None, alt_rank_weight=0.0, alt_rank_margin=0.0,
                  alt_cons_edge_weight=0.0, alt_cons_pka_weight=0.0, alt_cons_stopgrad=False, alt_edge_only=False, quartet_weight=0.0,
-                 chain_quartet_weight=0.0, chain_quartet_tau=1.0, chain_quartet_k=32):
+                 chain_quartet_weight=0.0, chain_quartet_tau=1.0, chain_quartet_k=32,
+                 edge_topk_weight=0.0, edge_topk_target="crystal", edge_topk_k=4, edge_topk_cap=64, edge_topk_centre="global"):
         import jax
         import jax.numpy as jnp
         import optax
@@ -381,6 +382,11 @@ class AuxEngine:
         from . import production_residue
         residue_burial_siamese = bool(residue_burial_siamese); residue_burial = bool(residue_burial) or residue_burial_siamese
         self.residue_edge_weight = residue_edge_weight = float(residue_edge_weight)
+        self.edge_topk_weight = topk_weight = float(edge_topk_weight)
+        if not np.isfinite(topk_weight) or topk_weight < 0 or edge_topk_target not in ("crystal", "bound") or edge_topk_k < 1 or edge_topk_cap < 1 or edge_topk_centre not in ("global", "double", "signed"):
+            raise ValueError("edge top-k: finite weight >= 0, crystal/bound target, positive k/cap required")
+        if topk_weight and (not residue_edge_weight or alt_edge_only or alt_rank_weight or alt_cons_edge_weight or alt_cons_pka_weight):
+            raise ValueError("--edge-topk-weight needs --residue-edge-weight; alt-geometry terms are not supported")
         if (residue_burial or residue_edge_weight) and ("aa_types" not in params or heads != "burial" or mode != "ce"):
             raise ValueError("--residue-burial / --residue-edge-weight need --all-residue-tokens and --aux-heads burial (ce)")
         if gate_weight and "aa_types" not in params: raise ValueError("--gate-weight needs --all-residue-tokens")
@@ -458,7 +464,7 @@ class AuxEngine:
                 z = production_residue.residue_embedding(p, tokens, n_nodes)
                 residue["edge"] = production_residue.pair_logits(p, z, graph["edge_a"], graph["edge_b"])
                 residue["edge_target"] = graph["edge_target"]; residue["edge_weight"] = graph["edge_weight"]
-                if decoy_batch_weight or negatives: residue["z"] = z
+                if decoy_batch_weight or negatives or topk_weight: residue["z"] = z
             return (8 * jnp.tanh(linear(p["head"], tokens)[:, 0]))[query_site], linear(p["aux_burial"], tokens)[query_site], \
                 (linear(p["aux_interface"], tokens)[query_site] if use_interface else jnp.zeros((query_site.shape[0], 1), jnp.float32)), geometry, ph, \
                 tokens[query_site] if bind_weight or paired_delta else jnp.zeros((query_site.shape[0], 1), jnp.float32), gate, residue
@@ -690,6 +696,12 @@ class AuxEngine:
                     sides=graphs["residue_side"][:, 1] if "residue_side" in graphs else None)
                 chained = production_residue.chain_quartet_terms(p, residue["z"][:, 1], side_a, side_b, chain_batch[1], valid, chain_tau, chain_k)
                 total = total + chain_weight * chained[0]
+            spectral = None
+            if topk_weight and "edge" in residue:
+                spectral = production_residue.topk_terms(p, residue["z"][:, 1], residue["z"][:, 0],
+                    graphs["topk_a"][:, 1], graphs["topk_b"][:, 1], graphs["topk_mask"][:, 1],
+                    graphs["topk_crystal"][:, 1], valid, edge_topk_target, edge_topk_k, edge_topk_centre)
+                total = total + topk_weight * spectral[0]
             if decoys and "edge" in residue:  # decoy-rank-v1; the aux tuple gains (re-typed, in-batch) margin losses
                 terms = decoy_losses(p, edge_graphs, residue, valid, key) if not hotspot else decoy_losses(p, edge_graphs, residue, valid, key, z_masked)
                 retyped, batched = terms[:2]
@@ -707,7 +719,11 @@ class AuxEngine:
                 if quartet is not None: terms = (*terms, *([0.0] * (QUARTET_SLOT - len(terms))), *quartet)  # quartet-rank-v1: slots 10-12
                 if chained is not None:  # quartet-rank-v2: slots 13-22 = loss, accuracy, quartets, softplus sum, correct x 3, count x 3 (hetero, homo, abag)
                     terms = (*terms, *([0.0] * (CHAIN_SLOT - len(terms))), *chained[:4], *(chained[4][c] for c in range(3)), *(chained[5][c] for c in range(3)))
+                if spectral is not None:
+                    terms = (*terms, *([0.0] * (production_residue.TOPK_SLOT - len(terms))), *spectral)
                 return total, (state_loss, pair_loss, ph_loss, bind_loss, terms)
+            if spectral is not None:
+                return total, (state_loss, pair_loss, ph_loss, bind_loss, (*(0.0 for _ in range(production_residue.TOPK_SLOT)), *spectral))
             if alt_edge_only:
                 return total, (state_loss, pair_loss, ph_loss, bind_loss, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0 if ranked is None else ranked,
                                                                             *(consistent if consistent is not None else (0.0, 0.0)), burial, gated))
@@ -1212,7 +1228,8 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
           alt_weights=None, alt_cons_edge_weight=0.0, alt_cons_pka_weight=0.0, alt_cons_stopgrad=False, alt_edge_only=False, within_target="distance",
           quartet_weight=0.0, quartet_count=None, smoke_batches=5, quartet_grad_norms_every_epoch=False,
           pinder_manifest=None, pinder_extra=None, mask_store_extra=None,
-          chain_quartet_weight=0.0, chain_quartet_count=None, chain_quartet_tau=None, chain_quartet_k=None, chain_quartet_abag_min=None):
+          chain_quartet_weight=0.0, chain_quartet_count=None, chain_quartet_tau=None, chain_quartet_k=None, chain_quartet_abag_min=None,
+          edge_topk_weight=0.0, edge_topk_target="crystal", edge_topk_k=4, edge_topk_cap=64, edge_topk_centre="global"):
     import jax
     import jax.numpy as jnp
     from pkanet.ogqt import initialize as initialize_ogqt, predict_shift
@@ -1225,6 +1242,11 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
     else: total = EPOCHS
     from .gqt_multitask_replay import JointEngine
     from .trainer import load_checkpoint, save_checkpoint
+    edge_topk_weight = float(edge_topk_weight)
+    if not np.isfinite(edge_topk_weight) or edge_topk_weight < 0 or edge_topk_target not in ("crystal", "bound") or edge_topk_k < 1 or edge_topk_cap < 1 or edge_topk_centre not in ("global", "double", "signed"):
+        raise ValueError("edge top-k: finite weight >= 0, crystal/bound target, positive k/cap required")
+    if edge_topk_weight and (not residue_edge_weight or aux_weight is None or alt_source):
+        raise ValueError("--edge-topk-weight needs --residue-edge-weight and --aux-weight, and no --alt-source")
     # quartet-rank-v1 (2026-11-15): validated before the run directory is touched
     quartet_weight = float(quartet_weight); quartet_count = production_residue.QUARTET_COUNT if quartet_count is None else int(quartet_count)
     if quartet_weight < 0 or quartet_count < 1: raise ValueError((quartet_weight, quartet_count))
@@ -1406,6 +1428,7 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
                                         alt_cons_edge_weight, alt_cons_pka_weight, alt_cons_stopgrad, *((True,) if alt_edge_only else ())),
         **production_residue.quartet_provenance(quartet_weight, quartet_count),
         **production_residue.chain_provenance(chain_weight, chain_count, chain_tau, chain_k, chain_abag_min, chain_pool_tsv),
+        **production_residue.topk_provenance(edge_topk_weight, edge_topk_target, edge_topk_k, edge_topk_cap, edge_topk_centre),
         **({"smoke_batches": smoke_batches} if smoke and smoke_batches != 5 else {}),
         **({"pinder_pool": {"manifest": str(pinder_manifest), "manifest_sha256": digest(pinder_manifest), "pool": manifests["pinder"].get("pool"),
                             "pool_sha256": manifests["pinder"].get("pool_sha256"), "extra": str(pinder_extra),
@@ -1469,6 +1492,7 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
     if mask_oracle is not None:
         train_pinder.hotspot = (hotspot_store, mask_oracle, float(mask_keep), float(mask_soft)) + ((mask_sides, float(mask_prob)) if mask_v2 else ())
     if quartet_weight: train_pinder.quartet_count = quartet_count  # quartet-rank-v1
+    if edge_topk_weight: train_pinder.edge_topk_cap = edge_topk_cap
     if alt_prob: train_pinder.alt = production_alt.AltConfig(alt_entries, alt_prob, keep_crystal=bool(alt_rank_weight or consistency or alt_edge_only), weights=alt_weights,
                                                              **({"alt_rsa": False} if alt_edge_only else {}))
     if pinder_extra is not None: production_extra.attach(train_pinder, root, pinder_extra, mask_store_extra)  # quartet-rank-v1b
@@ -1524,7 +1548,9 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
                               if consistency else {}),
                            **({"alt_edge_only": True} if alt_edge_only else {}),
                            **({"quartet_weight": quartet_weight} if quartet_weight else {}),
-                           **({"chain_quartet_weight": chain_weight, "chain_quartet_tau": chain_tau, "chain_quartet_k": chain_k} if chain_weight else {}))
+                           **({"chain_quartet_weight": chain_weight, "chain_quartet_tau": chain_tau, "chain_quartet_k": chain_k} if chain_weight else {}),
+                           **({"edge_topk_weight": edge_topk_weight, "edge_topk_target": edge_topk_target,
+                               "edge_topk_k": edge_topk_k, "edge_topk_cap": edge_topk_cap, "edge_topk_centre": edge_topk_centre} if edge_topk_weight else {}))
         engine.ph_table = ph_table
         state = engine.optimizer.init(params)
         step_key = jax.random.PRNGKey(seed + 200003)
@@ -1616,6 +1642,9 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
                                           map(float, np.mean(np.asarray(jnp.stack(decoy_values)), axis=0))))
                                  if decoy_values else {}),
                               **(chain_history(np.mean(np.asarray(jnp.stack(decoy_values)), axis=0)) if chain_weight and decoy_values else {}),
+                              **(dict(zip(("pinder_edge_topk_loss", "pinder_edge_topk_covered"),
+                                  map(float, np.mean(np.asarray(jnp.stack(decoy_values)), axis=0)[production_residue.TOPK_SLOT:production_residue.TOPK_SLOT+2])))
+                                 if edge_topk_weight and decoy_values else {}),
                               **({"pinder_mask_kept_fraction": float(mask_totals[0] / max(mask_totals[1], 1.0)), "pinder_mask_kept": int(mask_totals[0]),
                                   "pinder_mask_surface": int(mask_totals[1]), "pinder_mask_fallbacks": int(mask_totals[2]), "pinder_mask_complexes": int(mask_totals[3])}
                                  if mask_oracle is not None else {}),
@@ -1844,6 +1873,11 @@ def main(argv=None):
     p.add_argument("--residue-burial", action="store_true", help="PINDER burial on every residue token (production_residue)")
     p.add_argument("--residue-burial-siamese", action="store_true", help="per-residue burial on both branches + paired change term (implies --residue-burial)")
     p.add_argument("--residue-edge-weight", type=float, default=0.0, help="residue contact-edge head weight (production_residue)")
+    p.add_argument("--edge-topk-weight", type=float, default=0.0, help="target-only spectral matching on unmasked free-branch pair logits; zero = unchanged objective")
+    p.add_argument("--edge-topk-target", choices=("crystal", "bound"), default="crystal")
+    p.add_argument("--edge-topk-k", type=int, default=4)
+    p.add_argument("--edge-topk-cap", type=int, default=64, help="surface residues per interaction side (H+L together)")
+    p.add_argument("--edge-topk-centre", choices=("global", "double", "signed"), default="global", help="global = unchanged top-k path; double projects interactions; signed matches rank-k interactions with global-energy normalisation")
     p.add_argument("--decoy-retype-weight", type=float, default=0.0, help="margin loss vs re-typed decoy partners on the edge head (production_residue; needs --residue-edge-weight)")
     p.add_argument("--decoy-batch-weight", type=float, default=0.0, help="margin loss vs in-batch cross-complex decoy partners on the edge head (production_residue)")
     p.add_argument("--within-weight", type=float, default=0.0, help="within-complex interface-vs-interface listwise loss on the edge head (production_residue, negatives-v1)")
@@ -1961,7 +1995,8 @@ def main(argv=None):
                        args.alt_weights, args.alt_cons_edge_weight, args.alt_cons_pka_weight, args.alt_cons_stopgrad, args.alt_edge_only, args.within_target,
                        args.quartet_weight, args.quartet_count, args.smoke_batches, args.quartet_grad_norms,
                        args.pinder_manifest, args.pinder_extra, args.mask_store_extra, args.chain_quartet_weight, args.chain_quartet_count,
-                       args.chain_quartet_tau, args.chain_quartet_k, args.chain_quartet_abag_min)
+                       args.chain_quartet_tau, args.chain_quartet_k, args.chain_quartet_abag_min,
+                       args.edge_topk_weight, args.edge_topk_target, args.edge_topk_k, args.edge_topk_cap, args.edge_topk_centre)
         print(json.dumps({"selected_epoch": result["selected_epoch"], "selection": result["validation"]["selection"]}))
 
 
