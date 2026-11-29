@@ -290,8 +290,22 @@ class _Source:
 
 
 class PinderSource(_Source):
-    def __init__(self, manifest, store_path=None, config=None, fraction=1.0, norms=None, spread=True, sidechains=None):
+    def __init__(self, manifest, store_path=None, config=None, fraction=1.0, norms=None, spread=True, sidechains=None,
+                 exclude_rebuilt_site_labels=None):
         super().__init__(manifest, store_path, config, spread, sidechains); self.norms = norms or normalization(manifest, fraction)
+        self.exclude_rebuilt_site_labels = manifest.get("exclude_rebuilt_site_labels", False) if exclude_rebuilt_site_labels is None else exclude_rebuilt_site_labels
+        if type(self.exclude_rebuilt_site_labels) is not bool:
+            raise ValueError("exclude_rebuilt_site_labels must be a boolean")
+
+    def _repair_label_mask(self, row, mask):
+        if not self.exclude_rebuilt_site_labels:
+            return mask
+        # Supervision only: the exact cached coordinates, edges and targets remain.
+        rebuilt = np.asarray(row["query_functional_atoms_rebuilt"], bool)
+        modelled = np.asarray(row["query_modelled_residue"], bool)
+        if rebuilt.shape != (row["q"],) or modelled.shape != rebuilt.shape:
+            raise ValueError("repair label provenance does not match query inventory")
+        return mask & ~_pad(rebuilt | modelled, mask.shape)
 
     def load(self, ids):
         from .gqt_paired_pinder import _load_one
@@ -300,6 +314,7 @@ class PinderSource(_Source):
             raw = self.store.raw(row["id"]); graph, target, mask, *rest = _load_one(raw, row, capacity, self.norms); graph = self._side(graph, row["id"], capacity[0])
             graph, mask = self._cys(graph, raw, row["id"], capacity[0], mask, True); graph = self._residue(graph, row["id"], capacity[0])
             graph = self._alt(graph, row["id"], capacity)
+            mask = self._repair_label_mask(row, mask)
             return (self._spread(graph), target, mask, *rest)
         items = list(self.pool.map(one, rows))
         # clear: targets(1), mask(2), burial(3), interface(4); graphs/metadata stay as copies of a real structure
