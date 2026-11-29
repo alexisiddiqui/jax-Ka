@@ -148,6 +148,27 @@ class ReleaseWriter:
         if self.since_checkpoint >= 64: self.checkpoint()
         return row
 
+    def add_encoded(self, parent, frame, raw_bytes, *, summary=None):
+        """Append a worker-compressed frame, validating framing before writing.
+
+        Finalisation still verifies every byte. Compression can therefore run
+        in bounded CPU workers without a second serial recompression pass.
+        """
+        if parent in self.ids: raise ValueError(f'duplicate parent: {parent}')
+        record = decode(frame, max_output_size=raw_bytes)
+        if record['metadata'].get('parent') != parent: raise ValueError('encoded record identity mismatch')
+        if len(frame) > self.shard_bytes: raise ValueError('record exceeds shard limit')
+        if self.position and self.position + len(frame) > self.shard_bytes:
+            self.checkpoint(); self.handle.close(); self.shard += 1; self.position = 0
+            if self.shard + 8 > self.file_limit: raise ValueError('release file budget exceeded')
+            self._open(); self.checkpoint()
+        row = dict(id=parent, shard=self._name(), offset=self.position, bytes=len(frame),
+            raw_bytes=raw_bytes, sha256=hashlib.sha256(frame).hexdigest(), summary=summary or {})
+        self.handle.write(frame); self.position += len(frame); self.rows.append(row); self.ids.add(parent)
+        self.since_checkpoint += 1
+        if self.since_checkpoint >= 64: self.checkpoint()
+        return row
+
     def finish(self, *, expected_ids=None):
         self.checkpoint()
         if expected_ids is not None and set(expected_ids) != self.ids:

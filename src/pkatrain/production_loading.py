@@ -273,6 +273,7 @@ class _Source:
 
     def close(self):
         self.pool.shutdown(wait=True); self.store.close()
+        for store in getattr(self,'_owned_alternate_stores',[]):store.close()
 
     def provenance(self):
         return {"source": self.__class__.__name__, "store": str(self.store.path),
@@ -357,13 +358,46 @@ class PkpdbSource(_Source):
         items = list(self.pool.map(lambda row: self._one(row, capacity), rows))
         return _stack(items, self.policy.batch_size(bucket), clear=(1, 2, 3) if self.weights else (1, 2))
 
+    def geometry_views(self, ids):
+        """Native/alternate geometry pairs, separate from supervised batches."""
+        if self.alt is None: raise ValueError('No alternate geometry source configured')
+        if self.sidechains is not None: raise ValueError('AF views are not sidechain-ready')
+        from .production_alt import site_geometry_view
+        from .production_native import augmentation_guard
+        rows, _, capacity = self._bucket(ids)
+        result=[]
+        for row in rows:
+            native=self._one(row,capacity)[0]
+            guard=augmentation_guard(self.manifest,row)
+            if guard is None: raise ValueError('Site-only prediction views require qualified native-scope receipts')
+            alternate,status=site_geometry_view(native,self.alt,row['id'],row['n'],capacity,role_guard=guard)
+            result.append((native,alternate,status))
+        return result
+
 
 def source_from_manifest(manifest, **kwargs):
     """Build a source without encoding SAbDab/VHH records as PINDER entries."""
+    alternate=kwargs.pop('alternate',None)
     if manifest_kind(manifest) == 'paired':
         cls = PinderSource if manifest['dataset'] == 'pinder' else PairedSource
-        return cls(manifest, **kwargs)
-    return PkpdbSource(manifest, **kwargs)
+        source=cls(manifest, **kwargs)
+    else:source=PkpdbSource(manifest, **kwargs)
+    if alternate is not None:
+        try:
+            if source.sidechains is not None:raise ValueError('AF alternate views support backbone-only inputs')
+            if manifest.get('augmentation_role_policy',{}).get('schema_version')!=2:
+                raise ValueError('AF source routing requires versioned prediction receipts')
+            from .production_alt import AltConfig
+            source.alt=AltConfig(alternate['store'],alternate.get('probability',1.),
+                keep_crystal=alternate.get('keep_crystal',False),alt_rsa=alternate.get('alt_rsa',False))
+            for store,_,_ in source.alt.entries:
+                if getattr(store,'source',None)!=manifest['dataset']:raise ValueError('Alternate source identity mismatch')
+            source._owned_alternate_stores=list({id(store):store for store,_,_ in source.alt.entries}.values())
+        except Exception:
+            if source.alt is not None:
+                for store,_,_ in source.alt.entries:store.close()
+            source.close();raise
+    return source
 
 
 # ---------------------------------------------------------------- checks

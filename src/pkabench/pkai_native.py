@@ -12,6 +12,14 @@ import sys
 import time
 from .runtime import atomic_json, digest, require_compute
 MODELS = {'pkai': 'pKAI', 'pkai_plus': 'pKAI+'}
+def requested_states(data):
+    """Native requests keep all three states; views request real assemblies only."""
+    states=data.get('states',['AB','A','B'])
+    if (not isinstance(states,list) or not states or len(set(states))!=len(states)
+        or any(s not in {'AB','A','B','assembly'} for s in states)
+        or set(states)!=set(data['mappings'])):
+        raise ValueError('Invalid teacher assembly inventory')
+    return states
 def read(path):
     return json.loads(Path(path).read_text())
 
@@ -32,7 +40,7 @@ def predict(request, destination):
     actual={str(package/name) for name in expected_names}
     if actual!=set(data['teacher_input_pins']):raise ValueError('Teacher package differs from pinned protocol')
     labels={m:{} for m in MODELS};errors=[];timings={};states={}
-    for state in ['AB','A','B']:
+    for state in requested_states(data):
         mapping=data['mappings'][state]
         forward={(c,int(n)):(oc,int(on),oi) for c,n,oc,on,oi in mapping['residues']}
         assigned={(c,int(n)):(kind,oc,int(on)) for c,n,kind,oc,on in mapping['termini']}

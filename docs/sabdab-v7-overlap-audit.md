@@ -1223,3 +1223,154 @@ The final evidence is pinned by `recovery-v1/stage-receipt.json`, alongside
 `completion.json`, `qualification.json`, `feature-holds.json` and the immutable
 `release/manifest.json`. The cache is qualified but inactive. No model training,
 Isambard transfer, source-pool activation or new commit was performed here.
+
+### V7 native-surface reuse and PINDER Fv export
+
+The subsequent pool coverage audit is frozen under
+`_runtime/masif-v7-coverage-audit-v1`. Among 90,320 current native assemblies,
+55,481 pKPDB, 241 PINDER and 4,715 SAbDab assemblies already have complete
+qualified surface selections. Four SAbDab complexes remain feature-held.
+The older native cache requires an explicit v7 group/split overlay before
+activation: 790 retained pKPDB/PINDER assemblies change train/validation role,
+covering 1,435 surface frames. A role change does not require recalculating
+the surface. This metadata audit inherits the previous exhaustive pKPDB QA;
+it does not rehash the entire 170-GB payload. All 482 retained PINDER frames
+additionally passed current native AB-source hash checks.
+
+`benchmarks/masif_v7_partial_qualify.py` checks previously audited partial
+pKPDB outputs that were absent from the complete-assembly release. In the
+approved follow-up, all 929 candidates across 420 assemblies passed current
+native input pins, exact re-exported PDB hashes, exact canonical selections,
+mesh/feature checks and native surface extent checks. The 923 `original-v1`
+and six `terminal-oxt-mesh-coverage-v2` profiles are retained. No arrays are
+modified, no surfaces are recalculated and no incomplete assembly is promoted.
+Consequently fresh calculation requires 2,421 pKPDB and 56,990 PINDER surfaces,
+59,411 in total. The inactive reuse references and remaining task tables are
+under `_runtime/masif-v7-native-export-v1`.
+
+Of the missing PINDER inputs, 253 complexes use the actual frozen cropped-Fv
+model context rather than the older full partner coordinates. The new
+`pkabench.pinder_native_units` adapter reads the pinned current Fv CIF and the
+original `structure.json` crop/side evidence. It verifies their byte hashes,
+the full model atom/coordinate signature, native node order and the supplied
+H/L-versus-G biological partition. It does not interpret the intentionally
+absent constant domain as a full-length missing tail, invent a missing light
+chain or fill internal gaps. Observed gaps and physical chains retain separate
+surface-export segments under the existing terminal-oxygen policy.
+
+`benchmarks/masif_v7_fv_inventory.py` freezes the 506 required partner views
+from current v7 membership and native-scope evidence. The annotation entrypoint
+accepts them with `--pinder-fv-inventory`; optional `--surface-states A,B`
+selects explicit views. Each A surface contains the complete supplied H/L
+antibody, and B contains G. Ordinary PINDER exports retain their existing
+path. An explicitly declared Fv input without its pinned prepared reference
+is rejected rather than routed to old full-partner data. Every prepared Fv
+export must match the requested canonical residue selection.
+
+The CPU validation passed 42 targeted regressions and checked all 253 real
+Fv source contexts (211 train, 42 validation). Eight partner exports from a
+four-complex size/role canary preserved all original heavy-atom coordinates
+within PDB rounding, and four ordinary PINDER controls reproduced their prior
+native PDB bytes exactly. `export-canary.json`, `partial-qualification/`,
+`fv-inventory.json` and `work-plan.json` record the evidence. These are native
+input/export checks, not new MaSIF feature annotation or training runs. The
+reuse plans and feature inventories remain inactive pending complete partner
+coverage and explicit v7 membership routing.
+
+### Remaining pKPDB surface build
+
+The approved pKPDB-only increment is frozen under
+`_runtime/pkpdb-v7-masif-build-v1`: 2,421 fresh surfaces across 1,384 previously
+incomplete native assemblies, with 929 independently qualified partial frames
+reused. The new `--pkpdb-v7-inventory` route accepts current v7 operational
+membership rather than forcing it into the historical recovery loader's
+v4/v5 split. Every selection is projected from canonical model residue IDs
+through actual physical-chain labels to the original chain-index namespace.
+Joint antibody/antigen assemblies retain their declared scope.
+
+An eight-worker CPU preflight independently exported all requested views.
+2,407 exports passed and 14 failed the existing CA/C/O terminal-oxygen
+requirement. Missing CCD heavy atoms are counted without synthesising them.
+The whole-assembly canary is selected from chemically complete exports and
+includes both operational roles. Its 29 fresh surfaces are subsequently reused
+in the full build, and their complete canonical assembly partitions are checked
+alongside any previously qualified partial counterparts.
+
+After canary qualification, automatic dispatch reserves twenty normal workers
+on comp0651 and four workers on each of comp0601/0602/0603/0606. These are
+80 CPU/160-GiB and four 16-CPU/32-GiB allocations. Two separate one-A40 jobs
+on comp1400 each reserve eight CPUs and 16 GiB. No preparation runs there;
+two GPUs and 32 comp1400 CPUs remain available to other work. Slurm limits,
+dependent GPU cleanup and a dispatch watchdog bound resource use on failures.
+
+`masif_v7_pkpdb_qualify.py` independently checks fresh source/role/selection,
+mesh fields, preparation and GPU-reference evidence. It incorporates qualified
+reuse by explicit frame and native-export hashes, retains original preparation
+receipts, and relinks only operational metadata. Every tensor is hashed before
+packing and compared after reading the actual packed assembly. Complete native
+canonical partitions are required. Diagnosed native preparation/meshing failures
+hold the entire assembly; unexpected infrastructure failures prevent publication.
+Publication uses a private staging directory until these checks and the actual
+`MaSIFStore` reader pass. No labels or training membership are rewritten.
+
+56 targeted regressions passed, including an actual packed increment whose
+reused old-training frame is exposed under current validation membership while
+its source record and feature tensors remain unchanged. The build's `jobs.json`,
+`bulk-jobs.json`, `status.py`, `canary-qualification.json` and final
+`qualification.json` are the run evidence. The increment remains inactive;
+running the jobs does not imply that every previously incomplete source will
+produce acceptable surface features.
+
+The initial pKPDB canary stopped bulk dispatch after three mesh-coverage
+failures. Its 26 successful frames were preserved. Coordinate-preserving rigid
+sampling and the existing remesh fallback recovered `2fiv/chain-2`; `2dck/chain-0`
+and `3er5/chain-1` still failed unchanged coverage thresholds in a second rigid
+orientation. Their complete assemblies are explicitly feature-held. No native
+coordinates, atom radii, probe/density settings or mesh thresholds were changed.
+
+The resumed canary gate verifies all 27 successful frames, complete disjoint
+canonical partitions for unheld assemblies, and both operational roles. A
+source-hold marker must exactly match the failed outcomes and pin their source
+inventory and report; unexpected infrastructure failures cannot be approved as
+source holds. The original failed report remains immutable, with the recovered
+canary accessed through a pinned overlay. New tests also reject improper rigid
+reflections, coordinate drift and changed overlay evidence; 60 targeted cases
+passed before restart.
+
+The restart evidence is under `canary-recovery-v1`. The five bulk shards were
+submitted only after requalification and readiness of two new GPU consumers.
+The logical `general603` shard now uses comp0608 because comp0603 was occupied.
+Final QA and independent GPU cleanup remain dependent jobs. `active-spool.json`
+identifies the current consumer spool, and `status.py` distinguishes the retained
+original dispatch failure from the current run. pKAI labels, pool membership and
+source preparation limits remain unchanged.
+
+On restart, comp0651 had only 48 CPUs available. Its still-pending 80-CPU
+request was replaced with a 48-CPU/96-GiB, twelve-worker job, and final QA's
+dependency was updated before the original pending request was cancelled.
+Together with the four generalaccess jobs, 28 preparation workers run off
+comp1400. `resource-adjustment.json` records the change; the surface inventory
+and scientific settings are unchanged.
+
+The fresh pKPDB calculation subsequently finished with 1,723 successful
+surfaces and 698 explicit preparation/geometry failures. The failed surfaces
+affect 564 assemblies. Final packing exposed an optional legacy metadata
+field: some previously qualified source frames never recorded a `group`.
+The qualifier now preserves that absence as `original_group: null` with
+`original_group_recorded: false`; current grouping still comes only from the
+frozen v7 membership. It does not invent an original group or alter feature
+tensors. The missing-group cases were added to the actual packed-reader
+regression, bringing the targeted suite to 63 passing tests. The CPU-only
+packing/reader rerun and original failure evidence are under `qa-fix-v1`.
+
+That rerun passed. The inactive increment contains 820 complete assemblies
+(75 training, 745 validation) and 1,791 surfaces: 1,686 fresh frames and 105
+reused frames. The other 564 assemblies (543 training, 21 validation) remain
+feature-held; valid orphan surfaces are not exposed as complete examples.
+The payload is 2,456,735,056 compressed bytes in two shards. Seven manifest-
+declared files are required for transfer; writer checkpoint/lock artifacts
+are additional build files. Every covered assembly loaded successfully, every
+held assembly was rejected, all feature tensor hashes survived relinking, and
+the frozen source/membership pins still match. `completion.json` records the
+final state. All build GPUs have been released; production activation and the
+old cache's explicit v7 split/group overlay remain separate integration work.

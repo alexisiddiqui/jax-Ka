@@ -52,7 +52,7 @@ def augmentation_guard(manifest,row):
     """Opt-in v7 donor checks; legacy recipes do not acquire new behaviour."""
     policy=manifest.get('augmentation_role_policy')
     if policy is None:return None
-    if policy.get('schema_version')!=1:raise ValueError('Unknown augmentation role policy')
+    if policy.get('schema_version') not in (1,2):raise ValueError('Unknown augmentation role policy')
     recipient=manifest['dataset']+':'+row['id'];role=row['operational_role']
     def check(label,cid,suffix,record):
         key=cid if suffix is None else cid+'::'+suffix
@@ -61,6 +61,23 @@ def augmentation_guard(manifest,row):
         if route.get('recipient_unit_id')!=recipient:return 'augmentation_recipient_mismatch'
         if route.get('recipient_context_sha256')!=row.get('native_coordinate_sha256') or not route.get('recipient_context_sha256'):
             return 'augmentation_native_context_mismatch'
+        if '_afdb_metadata' in record and not (policy['schema_version']==2 and route.get('donor_kind')=='prediction'):
+            return 'unassessed_prediction_policy'
+        if policy['schema_version']==2 and route.get('donor_kind')=='prediction':
+            metadata=record.get('_afdb_metadata',{})
+            if policy.get('unit_roles',{}).get(recipient)!=role:return 'augmentation_recipient_role_mismatch'
+            if route.get('prediction_policy')!='recipient-native-scope-v1':return 'unassessed_prediction_policy'
+            if metadata.get('unit_id')!=recipient or metadata.get('native_context_sha256')!=row.get('native_coordinate_sha256'):
+                return 'augmentation_prediction_context_mismatch'
+            if not route.get('frame_sha256') or route['frame_sha256']!=metadata.get('frame_sha256'):
+                return 'augmentation_prediction_frame_mismatch'
+            if not route.get('donor_artifacts') or route['donor_artifacts']!=metadata.get('donor_artifacts'):
+                return 'augmentation_prediction_donor_mismatch'
+            if not route.get('mapping_receipt_sha256') or route['mapping_receipt_sha256']!=metadata.get('mapping_receipt_sha256'):
+                return 'augmentation_prediction_mapping_mismatch'
+            if not route.get('membership_sha256') or route['membership_sha256']!=policy.get('membership_sha256') or metadata.get('membership_sha256')!=route['membership_sha256']:
+                return 'augmentation_prediction_membership_mismatch'
+            return None
         donors=route.get('donor_unit_ids',[])
         if not donors:return 'unassessed_augmentation_donors'
         donor_roles=policy.get('unit_roles',{})

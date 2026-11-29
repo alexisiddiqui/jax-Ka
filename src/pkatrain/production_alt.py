@@ -156,7 +156,37 @@ class SideStore:
 
 
 def open_store(path):
-    return path if hasattr(path, "complex") else SideStore(path)
+    if hasattr(path, 'complex'): return path
+    return ReleaseSideStore(path) if (Path(path) / 'manifest.json').exists() else SideStore(path)
+
+
+class ReleaseSideStore:
+    """Verified sharded AF views, namespaced by one native source per release."""
+    def __init__(self, path):
+        from .augmentation_store import AugmentationStore
+        self.store = AugmentationStore(path); self.path = Path(path)
+        provenance = self.store.manifest['provenance']
+        if provenance.get('kind') != 'afdb-predicted-native-scope-v1' or provenance.get('source') not in {'pinder', 'sabdab', 'pkpdb'}:
+            self.store.close(); raise ValueError('Not a source-qualified AF geometry release')
+        self.source = provenance['source']
+        prefix = self.source + ':'
+        if any(not key.startswith(prefix) for key in self.store.by_id):
+            self.store.close(); raise ValueError('Mixed source identities in AF release')
+        self._ids = [key[len(prefix):] for key in self.store.by_id]
+        self.verification_sha256 = digest(self.path / 'verification.json')
+
+    def raw(self, key):
+        full = self.source + ':' + key
+        if full not in self.store.by_id: return None
+        frame = self.store.raw(full)
+        out = dict(frame['arrays'])
+        out['_afdb_metadata'] = dict(frame['metadata'], frame_sha256=self.store.by_id[full]['sha256'])
+        return out
+
+    def complex(self, cid): return None if '::' in cid else self.raw(cid)
+    def ids(self): return [cid for cid in self._ids if '::' not in cid]
+    def __len__(self): return len(self.ids())
+    def close(self): self.store.close()
 
 
 # ---------------------------------------------------------------- loader
@@ -184,7 +214,9 @@ def open_sources(spec):
         if isinstance(item, (str, Path)): path, suffix = parse_entry(str(item)); label = str(item).strip()
         else: path, suffix = item; label = f"{getattr(path, 'path', path)}{':' + suffix if suffix else ''}"
         if hasattr(path, "complex"): store = path
-        else: store = opened.get(str(path)) or opened.setdefault(str(path), SideStore(path))
+        else:
+            if str(path) not in opened:opened[str(path)]=open_store(path)
+            store=opened[str(path)]
         out.append((store, suffix, label))
     if not out: raise ValueError("empty --alt-source")
     if len({label for _, _, label in out}) != len(out): raise ValueError(("duplicate --alt-source entries", [label for _, _, label in out]))
@@ -251,6 +283,9 @@ def free_branch(graph, record, n_real, capacity, rsa=True, *, biological_side=No
     n, k, q, s, sk = capacity; rec_n = int(record["nodes"].shape[0])
     if rec_n != n_real: return graph, "n_mismatch"
     if record["neighbors"].shape[1] > k: return graph, "capacity_k"
+    if all(f in record for f in ALT_SITE_FIELDS):
+        if record['site_residue'].shape[0] > s: return graph, 'capacity_s'
+        if record['site_neighbors'].shape[1] > sk: return graph, 'capacity_sk'
     width = graph["nodes"].shape[-1]
     if width not in (NODE_WIDTH, NODE_WIDTH + BACKBONE_WIDTH): raise ValueError(("alt free branch supports the backbone-v1 side table only", width))
     if width > NODE_WIDTH and "backbone" not in record: return graph, "no_backbone"
@@ -279,6 +314,36 @@ def free_branch(graph, record, n_real, capacity, rsa=True, *, biological_side=No
         rsa = np.full(free["rsa_residue"].shape, -1.0, np.float32); rsa[:n_real] = np.nan_to_num(rsa_alt.astype(np.float32), nan=-1.0)
         free["rsa_residue"] = rsa
     return {name: np.stack((bound[name], free[name])) for name in graph}, None
+
+
+def site_geometry_view(graph, config, cid, n_real, capacity, *, role_guard):
+    """Site-only geometry API: returns no labels and never changes native load()."""
+    drawn, first = config.draw_entry(cid)
+    if not drawn: return graph, {'used': False, 'reason': 'native_by_draw'}
+    n, k, q, s, sk = capacity
+    reason = 'no_record'
+    for j in range(len(config.entries)):
+        store, suffix, label = config.entries[(first+j) % len(config.entries)]
+        record = lookup(store, cid, suffix)
+        if record is None: reason = 'no_record'; continue
+        if not alt_ok(record): reason = 'not_ok'; continue
+        reason = role_guard(label, cid, suffix, record)
+        if reason is not None: continue
+        if record['nodes'].shape[0] != n_real: reason = 'n_mismatch'; continue
+        if record['neighbors'].shape[1] > k: reason = 'capacity_k'; continue
+        if record['site_residue'].shape[0] > s or record['site_neighbors'].shape[1] > sk:
+            reason = 'capacity_site'; continue
+        if graph['nodes'].shape[-1] not in {NODE_WIDTH, NODE_WIDTH + BACKBONE_WIDTH}:
+            raise ValueError('AF geometry views require backbone-only nodes')
+        result = dict(graph)
+        for name in ALT_FIELDS + ALT_SITE_FIELDS:
+            result[name] = _pad(record[name], graph[name].shape).astype(graph[name].dtype) if name != 'nodes' else _pad(record[name], (n, NODE_WIDTH))
+        if graph['nodes'].shape[-1] > NODE_WIDTH:
+            result['nodes'] = np.concatenate((result['nodes'], _pad(record['backbone'], (n, BACKBONE_WIDTH))), axis=-1)
+        config.count('geometry_visits', 'geometry_alt')
+        return result, {'used': True, 'reason': 'qualified_prediction', 'source': label}
+    config.count('geometry_visits', reason)
+    return graph, {'used': False, 'reason': reason}
 
 
 def attach_alt(graph, config, cid, n_real, capacity, *, role_guard=None, biological_side=None):

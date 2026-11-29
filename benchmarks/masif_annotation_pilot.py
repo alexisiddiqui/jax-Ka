@@ -125,6 +125,8 @@ def canonical_partner_indices(chain,indices,expected_chains):
 def export_native(runtime,item,path,*,surface_policy=None):
     from jaxpropka.parameters import THREE_TO_INDEX
     from scipy.spatial import cKDTree
+    if item.get('input_scope_id')=='v6c-native-observed-Fv-coordinates' and not item.get('prepared_native'):
+        raise ValueError('Fv model inputs require their explicit pinned native reference')
     if item['dataset']=='pkpdb':
         from pkatrain.production_sidechains import _pkpdb_atoms
         from pkatrain.production_inputs import _residues
@@ -168,6 +170,18 @@ def export_native(runtime,item,path,*,surface_policy=None):
         bb=topology.backbone[canonical];chain=topology.chain_index[canonical];identity=topology.native_index[canonical]
         atoms=[{str(a.atom_name):a.coord for a in topology.residue(int(i))
             if str(a.element).upper() not in ('H','D')} for i in canonical]
+    elif item.get('prepared_native'):
+        from pkabench.pinder_native_units import load_prepared
+        if item['dataset'] != 'pinder' or item['cid'] != item['prepared_native']['cid'] or item['state'] not in ('A', 'B'):
+            raise ValueError('Prepared Fv export requires its pinned PINDER A/B identity')
+        topology, reference = load_prepared(item['prepared_native'])
+        canonical=np.asarray([i for i,key in enumerate(topology.keys)
+            if reference['side_by_chain'][key.chain]==item['state']],np.int32)
+        if canonical.tolist()!=item['canonical_residue_ids'] or len(canonical)!=item['n']:
+            raise ValueError('Prepared Fv canonical partner selection differs')
+        bb=topology.backbone[canonical];chain=topology.chain_index[canonical];identity=topology.native_index[canonical]
+        atoms=[{str(a.atom_name):a.coord for a in topology.residue(int(i))
+            if str(a.element).upper() not in ('H','D')} for i in canonical]
     else:
         from jaxpropka.topology import load_topology
         from biotite.structure.io import pdbx
@@ -189,6 +203,8 @@ def export_native(runtime,item,path,*,surface_policy=None):
         if item.get('unit_policy'):
             keys={(str(c),int(n),str(ins)) for _,_,c,n,ins in mapping}
             if len(canonical)!=len(keys):raise ValueError('partner map contains residues absent from canonical protein topology')
+    if 'canonical_residue_ids' in item and canonical.tolist()!=item['canonical_residue_ids']:
+        raise ValueError('Requested native canonical selection differs from exported source')
     segments=np.zeros(len(bb),np.int32)
     for i in range(1,len(bb)):
         segments[i]=segments[i-1]+int(chain[i]!=chain[i-1] or np.linalg.norm(bb[i-1,2]-bb[i,0])>2.)
@@ -314,7 +330,9 @@ def main():
     p.add_argument('--pkpdb-abag-inventory',type=Path,help='pinned pKPDB Ab/Ag assembly inventory; all chains of each partner stay together')
     p.add_argument('--native-unit-inventory',type=Path,help='source-pinned pKPDB recovery units, including intact antibody-only assemblies')
     p.add_argument('--sabdab-native-inventory',type=Path,help='pinned native SAbDab assemblies; joint Ab, joint Ag and bound surfaces')
-    p.add_argument('--surface-states',default=None,help='SAbDab states, e.g. A,B; default retains all inventory states')
+    p.add_argument('--pinder-fv-inventory',type=Path,help='pinned current PINDER cropped Fv inputs; joint H/L versus G')
+    p.add_argument('--pkpdb-v7-inventory',type=Path,help='pinned current v7 pKPDB native chain/biological assembly views')
+    p.add_argument('--surface-states',default=None,help='explicit native states, e.g. A,B; default retains all inventory states')
     p.add_argument('--msms-recovery-attempts',type=int,default=0,help='bounded retries with identical atom spheres in different orders')
     p.add_argument('--msms-command-timeout',type=int,default=120)
     p.add_argument('--force-mesh-fallback',action='store_true',help='replay the existing coverage-checked raw-MSMS remesh path')
@@ -340,10 +358,14 @@ def main():
         raise ValueError('Invalid bounded MSMS recovery settings')
     from masif_surface_quality import SURFACE_POLICY
     args.surface_policy=SURFACE_POLICY if args.preprocessing=='paper' else None
-    if sum(bool(x) for x in [args.coordinates,args.v5_antibody_root,args.pkpdb_abag_inventory,args.native_unit_inventory,args.sabdab_native_inventory])!=1:
-        raise ValueError('choose coordinate inventory, v5 PINDER antibody pool, or pKPDB Ab/Ag inventory')
+    if sum(bool(x) for x in [args.coordinates,args.v5_antibody_root,args.pkpdb_abag_inventory,args.native_unit_inventory,args.sabdab_native_inventory,args.pinder_fv_inventory,args.pkpdb_v7_inventory])!=1:
+        raise ValueError('choose exactly one native surface inventory')
     if args.sabdab_native_inventory and (args.dataset not in ('all','sabdab') or args.separate_chains or args.cohort_file or args.preprocessing!='paper'):
         raise ValueError('SAbDab native inventory requires paper preprocessing and complete biological assemblies')
+    if args.pinder_fv_inventory and (args.dataset not in ('all','pinder') or args.separate_chains or args.include_bound or args.cohort_file or args.preprocessing!='paper'):
+        raise ValueError('PINDER Fv inventory requires paper preprocessing and separate complete A/B biological assemblies')
+    if args.pkpdb_v7_inventory and (args.dataset not in ('all','pkpdb') or args.separate_chains or args.include_bound or args.cohort_file or args.preprocessing!='paper'):
+        raise ValueError('v7 pKPDB inventory requires paper preprocessing without chain expansion')
     if (args.v5_antibody_root or args.pkpdb_abag_inventory) and (args.separate_chains or args.include_bound or args.cohort_file):
         raise ValueError('v5 antibody annotations require complete separate Ab/Ag partner assemblies')
     if args.v5_antibody_root and args.dataset=='pkpdb' or args.pkpdb_abag_inventory and args.dataset=='pinder':
@@ -375,6 +397,20 @@ def main():
                 raise ValueError('Invalid SAbDab surface states')
             units=[u for u in units if u['state'] in states]
         units=[u for u in units if args.split=='all' or u['split']==args.split]
+        coordinate_sha=manifest['inventory_sha256']
+    elif args.pinder_fv_inventory:
+        from pkabench.pinder_native_units import surface_inventory
+        units,manifest=surface_inventory(args.pinder_fv_inventory)
+        if args.surface_states:
+            states=args.surface_states.split(',')
+            if not states or len(states)!=len(set(states)) or not set(states)<={'A','B'}:
+                raise ValueError('Invalid PINDER Fv surface states')
+            units=[u for u in units if u['state'] in states]
+        units=[u for u in units if args.split=='all' or u['split']==args.split]
+        coordinate_sha=manifest['inventory_sha256']
+    elif args.pkpdb_v7_inventory:
+        from masif_v7_pkpdb_build import load_inventory
+        units,manifest=load_inventory(args.pkpdb_v7_inventory,args.split)
         coordinate_sha=manifest['inventory_sha256']
     elif args.native_unit_inventory:
         from masif_pkpdb_recovery import load_inventory
@@ -409,7 +445,7 @@ def main():
     sample_metadata=dict(parents=sample,population=dict(Counter(r['family'] for r in units)),
         coordinate_manifest_sha256=coordinate_sha,source=manifest.get('source',f'native {args.dataset}, split={args.split}'),
         unit_policy=manifest.get('unit_policy','coordinate-inventory-v1'),surface_policy=args.surface_policy,
-        source_inventory=manifest if args.v5_antibody_root or args.pkpdb_abag_inventory or args.native_unit_inventory or args.sabdab_native_inventory else None,
+        source_inventory=manifest if args.v5_antibody_root or args.pkpdb_abag_inventory or args.native_unit_inventory or args.sabdab_native_inventory or args.pinder_fv_inventory or args.pkpdb_v7_inventory else None,
         checkpoint_sha256=args.checkpoint_sha256,preprocessing_profile=profile,
         paper_runtime_sha256=getattr(args,'paper_runtime_sha256',None),workers=args.workers,batch_size=args.batch_size,
         builder_sha256={name:digest(Path(__file__).with_name(name)) for name in
@@ -418,6 +454,10 @@ def main():
         inference_backend='jax-gpu' if args.gpu_python or args.gpu_spool else 'tensorflow-cpu',
         all_molecular_components=args.all_components,external_command_timeout_s=args.external_command_timeout)
     sample_metadata.update(cohort_metadata)
+    if args.pinder_fv_inventory:
+        sample_metadata['builder_sha256']['pinder_native_units.py']=digest(Path(__file__).resolve().parents[1]/'src/pkabench/pinder_native_units.py')
+    if args.pkpdb_v7_inventory:
+        sample_metadata['builder_sha256']['masif_v7_pkpdb_build.py']=digest(Path(__file__).with_name('masif_v7_pkpdb_build.py'))
     if args.msms_recovery_attempts or any(item.get('surface_completion') for item in sample):
         sample_metadata['builder_sha256']['masif_native_recovery.py']=digest(Path(__file__).with_name('masif_native_recovery.py'))
     if args.msms_recovery_attempts or args.force_mesh_fallback:
