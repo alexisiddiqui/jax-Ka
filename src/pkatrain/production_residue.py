@@ -931,10 +931,31 @@ def quartet_terms(p, z, idx, mask, valid, margin=QUARTET_MARGIN):
     return per(jax.nn.softplus(margin - delta)), per((delta > 0).astype(z.dtype)), jnp.sum(counted) / jnp.maximum(jnp.sum(jnp.asarray(valid, mask.dtype)), 1)
 
 
-def quartet_provenance(weight, count):
+def quartet_distill_terms(p, z_free, z_bound, idx, mask, valid):
+    """quartet-distill-v1 (2026-11-22): component distillation of the residue quartet. For each quartet (i, j, k, l) the four pair
+    logits s_ij, s_kl, s_il, s_kj of the unmasked free branch z_free (B, n, W) are pulled toward sigmoid(stop_gradient(the same
+    pair logits of the bound branch z_bound)): mean BCE over the four components, per complex over its masked quartets, then over
+    valid complexes with at least one (as quartet_terms). The quartet delta fixes only s_ij + s_kl - s_il - s_kj; this anchors
+    each component's level to the bound pass (teacher = same parameters, same step; no gradient through the bound logits)."""
+    import jax
+    import jax.numpy as jnp
+    import optax
+    rows = jnp.arange(z_free.shape[0])[:, None, None]; i, j, k, l = (idx[..., c] for c in range(4))
+    left, right = jnp.stack((i, k, i, k), axis=-1), jnp.stack((j, l, l, j), axis=-1)
+    student = pair_logits_from(p, z_free[rows, left], z_free[rows, right])
+    teacher = jax.nn.sigmoid(jax.lax.stop_gradient(pair_logits_from(p, z_bound[rows, left], z_bound[rows, right])))
+    per_quartet = jnp.mean(optax.sigmoid_binary_cross_entropy(student, teacher), axis=-1)  # (B, Q)
+    m = mask * jnp.asarray(valid, mask.dtype)[:, None]; n = jnp.sum(m, axis=1); counted = n > 0
+    return jnp.sum(jnp.where(counted, jnp.sum(per_quartet * m, axis=1) / jnp.maximum(n, 1), 0.0)) / jnp.maximum(jnp.sum(counted), 1)
+
+
+def quartet_provenance(weight, count, distill=0.0):
     if not weight: return {}
     return {"quartet_rank": {"weight": float(weight), "count": int(count), "general": int(count) // 2, "chemical": int(count) - int(count) // 2,
         "pool_cap": QUARTET_POOL, "margin": QUARTET_MARGIN, "contact_A": CUTOFF_A, "surface_rsa_min": SURFACE_RSA, "salt": QUARTET_SALT, "pool_salt": QUARTET_POOL_SALT,
+        **({"component_distill": {"weight": float(distill), "definition": "quartet-distill-v1: mean over the 4 quartet components of "
+            "BCE(free pair logit, sigmoid(stop_gradient(bound pair logit))), unmasked free and bound residue embeddings, per complex then over complexes "
+            "(production_residue.quartet_distill_terms); aux slot 23 = unweighted term"}} if distill else {}),
         "embeddings": "unmasked free-branch residue embeddings (aux_redge norm), full gradient into the encoder",
         "charge_classes": "residue type D/E -1, K/R +1, else 0 (H neutral at pH 7) + N-terminus +1 / C-terminus -1 (node columns 20 / 21), sign at +-0.5 "
                           "(pairing-rank-v1 used predicted free pKa at pH 7; not available in the loader)",

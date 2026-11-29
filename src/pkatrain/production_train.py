@@ -343,7 +343,7 @@ class AuxEngine:
                  residue_burial=False, residue_edge_weight=0.0, residue_burial_siamese=False, decoy_retype_weight=0.0, decoy_batch_weight=0.0,
                  within_weight=0.0, swap_weight=0.0, swap_mode="class", hotspot_mask=None, alt_rank_weight=0.0, alt_rank_margin=0.0,
                  alt_cons_edge_weight=0.0, alt_cons_pka_weight=0.0, alt_cons_stopgrad=False, alt_edge_only=False, quartet_weight=0.0,
-                 chain_quartet_weight=0.0, chain_quartet_tau=1.0, chain_quartet_k=32):
+                 chain_quartet_weight=0.0, chain_quartet_tau=1.0, chain_quartet_k=32, quartet_distill_weight=0.0):
         import jax
         import jax.numpy as jnp
         import optax
@@ -428,6 +428,11 @@ class AuxEngine:
         if quartet_weight:
             if not residue_edge_weight or not within_weight: raise ValueError("--quartet-weight needs --residue-edge-weight and --within-weight")
             if alt_rank_weight or consistency or alt_edge_only: raise ValueError("--quartet-weight is defined without the alt-geometry terms")
+        # quartet-distill-v1 (2026-11-22): + quartet_distill_weight x production_residue.quartet_distill_terms (each quartet component's
+        # free logit toward sigmoid(stop_gradient(bound logit))); aux slot 23 (DISTILL_SLOT)
+        self.quartet_distill_weight = quartet_distill = float(quartet_distill_weight)
+        if quartet_distill < 0: raise ValueError("--quartet-distill-weight must be >= 0")
+        if quartet_distill and not quartet_weight: raise ValueError("--quartet-distill-weight needs --quartet-weight")
         # quartet-rank-v2 (2026-11-19): + chain_quartet_weight x mean softplus(1 - (S(A1,B1) + S(A2,B2) - S(A1,B2) - S(A2,B1))), S = soft top-k
         # pooled free-branch aux_redge logits over surface pairs (production_residue.chain_quartet_terms); batch fields chain_role /
         # chain_quartet (host side, chain_quartet_batch) are removed from graphs before anything else; aux slots 13-22 (CHAIN_SLOT)
@@ -684,6 +689,11 @@ class AuxEngine:
             if quartet_weight and "edge" in residue:  # quartet-rank-v1: unmasked free-branch embeddings, gradient into the encoder
                 quartet = production_residue.quartet_terms(p, residue["z"][:, 1], graphs["quartet_idx"][:, 1], graphs["quartet_mask"][:, 1], valid)
                 total = total + quartet_weight * quartet[0]
+            distilled = None
+            if quartet_distill and "edge" in residue:  # quartet-distill-v1: components toward the bound pass (teacher detached)
+                distilled = production_residue.quartet_distill_terms(p, residue["z"][:, 1], residue["z"][:, 0], graphs["quartet_idx"][:, 1],
+                                                                     graphs["quartet_mask"][:, 1], valid)
+                total = total + quartet_distill * distilled
             chained = None
             if chain_weight and "edge" in residue:  # quartet-rank-v2: unmasked free-branch embeddings, gradient into the encoder
                 side_a, side_b = production_residue.chain_sides(graphs["nodes"][:, 1], graphs["node_mask"][:, 1], graphs["rsa_residue"][:, 1], chain_batch[0],
@@ -707,6 +717,7 @@ class AuxEngine:
                 if quartet is not None: terms = (*terms, *([0.0] * (QUARTET_SLOT - len(terms))), *quartet)  # quartet-rank-v1: slots 10-12
                 if chained is not None:  # quartet-rank-v2: slots 13-22 = loss, accuracy, quartets, softplus sum, correct x 3, count x 3 (hetero, homo, abag)
                     terms = (*terms, *([0.0] * (CHAIN_SLOT - len(terms))), *chained[:4], *(chained[4][c] for c in range(3)), *(chained[5][c] for c in range(3)))
+                if distilled is not None: terms = (*terms, *([0.0] * (DISTILL_SLOT - len(terms))), distilled)  # quartet-distill-v1: slot 23
                 return total, (state_loss, pair_loss, ph_loss, bind_loss, terms)
             if alt_edge_only:
                 return total, (state_loss, pair_loss, ph_loss, bind_loss, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0 if ranked is None else ranked,
@@ -1119,6 +1130,7 @@ def validate(engine, predict, params, sources, manifests, config, out=None, epoc
 
 
 QUARTET_SLOT = 10  # quartet-rank-v1: aux slots 10, 11, 12 = quartet softplus loss, accuracy, covered fraction (unweighted)
+DISTILL_SLOT = 23  # quartet-distill-v1: aux slot 23 = unweighted quartet component distillation BCE
 CHAIN_SLOT = 13  # quartet-rank-v2: aux slots 13-22 = chain loss, accuracy, quartets, softplus sum, correct (hetero, homo, abag), counts (same)
 CHAIN_NAMES = ("pinder_chain_softplus_batch_mean", "pinder_chain_accuracy_batch_mean", "pinder_chain_quartets", "pinder_chain_softplus_sum",
                "pinder_chain_correct_hetero", "pinder_chain_correct_homo", "pinder_chain_correct_abag", "pinder_chain_n_hetero", "pinder_chain_n_homo", "pinder_chain_n_abag")
@@ -1212,7 +1224,8 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
           alt_weights=None, alt_cons_edge_weight=0.0, alt_cons_pka_weight=0.0, alt_cons_stopgrad=False, alt_edge_only=False, within_target="distance",
           quartet_weight=0.0, quartet_count=None, smoke_batches=5, quartet_grad_norms_every_epoch=False,
           pinder_manifest=None, pinder_extra=None, mask_store_extra=None,
-          chain_quartet_weight=0.0, chain_quartet_count=None, chain_quartet_tau=None, chain_quartet_k=None, chain_quartet_abag_min=None):
+          chain_quartet_weight=0.0, chain_quartet_count=None, chain_quartet_tau=None, chain_quartet_k=None, chain_quartet_abag_min=None,
+          quartet_distill_weight=0.0):
     import jax
     import jax.numpy as jnp
     from pkanet.ogqt import initialize as initialize_ogqt, predict_shift
@@ -1230,6 +1243,8 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
     if quartet_weight < 0 or quartet_count < 1: raise ValueError((quartet_weight, quartet_count))
     if quartet_weight and (not within_weight or not residue_edge_weight or aux_weight is None or alt_source):
         raise ValueError("--quartet-weight needs --within-weight, --residue-edge-weight and --aux-weight, and no --alt-source")
+    quartet_distill_weight = float(quartet_distill_weight)
+    if quartet_distill_weight < 0 or (quartet_distill_weight and not quartet_weight): raise ValueError("--quartet-distill-weight needs --quartet-weight > 0")
     # quartet-rank-v2 (2026-11-19): cross-complex chain quartets, validated before the run directory is touched
     chain_weight = float(chain_quartet_weight)
     chain_count = production_residue.CHAIN_COUNT if chain_quartet_count is None else int(chain_quartet_count)
@@ -1404,7 +1419,7 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
         **production_residue.hotspot_provenance(mask_oracle, mask_keep, mask_soft, hotspot_store, mask_sides, mask_prob),
         **production_alt.alt_provenance(alt_prob, alt_store, val_alt, alt_rank_weight, alt_rank_margin, alt_entries, alt_weights,
                                         alt_cons_edge_weight, alt_cons_pka_weight, alt_cons_stopgrad, *((True,) if alt_edge_only else ())),
-        **production_residue.quartet_provenance(quartet_weight, quartet_count),
+        **production_residue.quartet_provenance(quartet_weight, quartet_count, quartet_distill_weight),
         **production_residue.chain_provenance(chain_weight, chain_count, chain_tau, chain_k, chain_abag_min, chain_pool_tsv),
         **({"smoke_batches": smoke_batches} if smoke and smoke_batches != 5 else {}),
         **({"pinder_pool": {"manifest": str(pinder_manifest), "manifest_sha256": digest(pinder_manifest), "pool": manifests["pinder"].get("pool"),
@@ -1524,6 +1539,7 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
                               if consistency else {}),
                            **({"alt_edge_only": True} if alt_edge_only else {}),
                            **({"quartet_weight": quartet_weight} if quartet_weight else {}),
+                           **({"quartet_distill_weight": quartet_distill_weight} if quartet_distill_weight else {}),
                            **({"chain_quartet_weight": chain_weight, "chain_quartet_tau": chain_tau, "chain_quartet_k": chain_k} if chain_weight else {}))
         engine.ph_table = ph_table
         state = engine.optimizer.init(params)
@@ -1616,6 +1632,8 @@ def train(root, run, fraction=0.1, smoke=False, batch=BATCH, paired_weight="none
                                           map(float, np.mean(np.asarray(jnp.stack(decoy_values)), axis=0))))
                                  if decoy_values else {}),
                               **(chain_history(np.mean(np.asarray(jnp.stack(decoy_values)), axis=0)) if chain_weight and decoy_values else {}),
+                              **({"pinder_quartet_distill_bce": float(np.mean(np.asarray(jnp.stack(decoy_values)), axis=0)[DISTILL_SLOT])}
+                                 if quartet_distill_weight and decoy_values else {}),
                               **({"pinder_mask_kept_fraction": float(mask_totals[0] / max(mask_totals[1], 1.0)), "pinder_mask_kept": int(mask_totals[0]),
                                   "pinder_mask_surface": int(mask_totals[1]), "pinder_mask_fallbacks": int(mask_totals[2]), "pinder_mask_complexes": int(mask_totals[3])}
                                  if mask_oracle is not None else {}),
@@ -1895,6 +1913,8 @@ def main(argv=None):
     p.add_argument("--ph-probe", action="store_true", help="pH head on stop-gradient site tokens with its own optimizer (trunk unaffected)")
     p.add_argument("--quartet-weight", type=float, default=0.0,
                    help="quartet-rank-v1: native-pairing quartet loss weight on the unmasked free-branch edge logits (production_residue.quartet_terms; 0 = off)")
+    p.add_argument("--quartet-distill-weight", type=float, default=0.0,
+                   help="quartet-distill-v1: distil each quartet component's free logit toward sigmoid(stop_gradient(bound logit)) (needs --quartet-weight; 0 = off)")
     p.add_argument("--quartet-count", type=int, default=None, help="quartets per complex visit (default production_residue.QUARTET_COUNT = 128; half chemically matched)")
     p.add_argument("--quartet-grad-norms", action="store_true", help="quartet-rank-v1: debug_quartet_grad_norms on the last batch of every epoch (always on under --smoke)")
     p.add_argument("--smoke-batches", type=int, default=5, help="with --smoke: PINDER / pKPDB batches per smoke epoch (default 5)")
@@ -1961,7 +1981,7 @@ def main(argv=None):
                        args.alt_weights, args.alt_cons_edge_weight, args.alt_cons_pka_weight, args.alt_cons_stopgrad, args.alt_edge_only, args.within_target,
                        args.quartet_weight, args.quartet_count, args.smoke_batches, args.quartet_grad_norms,
                        args.pinder_manifest, args.pinder_extra, args.mask_store_extra, args.chain_quartet_weight, args.chain_quartet_count,
-                       args.chain_quartet_tau, args.chain_quartet_k, args.chain_quartet_abag_min)
+                       args.chain_quartet_tau, args.chain_quartet_k, args.chain_quartet_abag_min, args.quartet_distill_weight)
         print(json.dumps({"selected_epoch": result["selected_epoch"], "selection": result["validation"]["selection"]}))
 
 
