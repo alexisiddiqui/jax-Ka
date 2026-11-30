@@ -41,7 +41,16 @@ for target in ['crystal','bound']:
         result[f'{target}-k{k}']=run(with_fields,**kw)
         if not args.reference:assert result[f'{target}-k{k}']==run(with_fields,**kw,edge_topk_centre='global')
 if not args.reference:
-    baseline=json.loads((out/'objective-reference.json').read_text());assert result==baseline,'global/weight-zero full-objective regression'
+    # The merged trainer reserves aux slot 23 for quartet distillation, so top-k moved from 23 to 24-25.
+    # Normalise: the only allowed difference is one extra zero aux leaf at the same position in every top-k case.
+    baseline=json.loads((out/'objective-reference.json').read_text());assert result.keys()==baseline.keys(),'case set changed';gap=set()
+    for case,cur in result.items():
+        ref=baseline[case];assert {**cur,'aux':None}=={**ref,'aux':None},f'{case}: loss/gradient regression'
+        if cur['aux']==ref['aux']:continue
+        a,b=cur['aux'],ref['aux'];assert len(a)==len(b)+1,f'{case}: aux layout changed'
+        i=next(j for j in range(len(b)) if a[j]!=b[j]) if a[:len(b)]!=b else len(b)
+        assert float.fromhex(a[i])==0. and a[:i]+a[i+1:]==b,f'{case}: aux regression beyond the reserved distill slot';gap.add(i)
+    assert len(gap)<=1,'reserved slot position differs between cases'
     double=run(with_fields,edge_topk_weight=.03,edge_topk_target='crystal',edge_topk_k=1,edge_topk_cap=4,edge_topk_centre='double');assert double['gradient']!=result['plain']['gradient']
     atomic_json(out/'objective-double.json',double)
 atomic_json(out/('objective-reference.json' if args.reference else 'objective-current.json'),result)
