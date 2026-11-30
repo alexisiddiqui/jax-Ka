@@ -303,9 +303,10 @@ class PinderSource(_Source):
         if not self.exclude_rebuilt_site_labels:
             return mask
         # Supervision only: the exact cached coordinates, edges and targets remain.
-        rebuilt = np.asarray(row["query_functional_atoms_rebuilt"], bool)
-        modelled = np.asarray(row["query_modelled_residue"], bool)
-        if rebuilt.shape != (row["q"],) or modelled.shape != rebuilt.shape:
+        rebuilt = np.asarray(row.get("query_functional_atoms_rebuilt"))
+        modelled = np.asarray(row.get("query_modelled_residue"))
+        if (rebuilt.dtype != np.bool_ or modelled.dtype != np.bool_ or
+                rebuilt.shape != (row["q"],) or modelled.shape != rebuilt.shape):
             raise ValueError("repair label provenance does not match query inventory")
         return mask & ~_pad(rebuilt | modelled, mask.shape)
 
@@ -337,8 +338,10 @@ class AuxPinderSource(PinderSource):
     the normalised w_burial / w_interface, which the auxiliary objectives do not use. `contacts` is any per-site
     production_aux.ContactTable (the rsa-bound-v1 table for Siamese burial); NaN -> -1 (masked)."""
 
-    def __init__(self, manifest, contacts, store_path=None, config=None, fraction=1.0, norms=None, spread=True, sidechains=None):
-        super().__init__(manifest, store_path, config, fraction, norms, spread, sidechains); self.contacts = contacts
+    def __init__(self, manifest, contacts, store_path=None, config=None, fraction=1.0, norms=None, spread=True, sidechains=None,
+                 exclude_rebuilt_site_labels=None):
+        super().__init__(manifest, store_path, config, fraction, norms, spread, sidechains,
+                         exclude_rebuilt_site_labels=exclude_rebuilt_site_labels); self.contacts = contacts
 
     def load(self, ids):
         from .gqt_paired_pinder import _load_one
@@ -347,6 +350,7 @@ class AuxPinderSource(PinderSource):
             raw = self.store.raw(row["id"]); graph, target, mask, _, _, metadata = _load_one(raw, row, capacity, self.norms)
             graph = self._side(graph, row["id"], capacity[0]); graph, mask = self._cys(graph, raw, row["id"], capacity[0], mask, True)
             graph = self._residue(graph, row["id"], capacity[0]); graph = self._alt(graph, row["id"], capacity)
+            mask = self._repair_label_mask(row, mask)
             score = self.contacts(row["id"])
             if len(score) != len(raw["rsa_free"]): raise AssertionError((row["id"], "contact table does not match the store"))
             rsa = _pad(np.nan_to_num(raw["rsa_free"].astype(np.float32), nan=-1.0), (q,))

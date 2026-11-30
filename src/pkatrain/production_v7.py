@@ -292,6 +292,21 @@ class MixedPaired(pl.AuxPinderSource):
         self.oracles=Routed(oracles)
         self.hotspot=(self.oracles,'pesto',.5,0.,'one',.5) if training else None
 
+    def _repair_label_mask(self,row,mask):
+        if not any(source.exclude_rebuilt_site_labels for source in self.sources.values()):
+            return mask
+        # IDs route tensor reads; provenance must agree before choosing a source's
+        # supervision policy. Use its original manifest row for the repair flags.
+        source_id, separator, native_id = row['id'].partition(':')
+        source = self.sources.get(source_id)
+        native = source.by_id.get(native_id) if source is not None else None
+        if (not separator or native is None or row.get('source') != source_id or
+                source.manifest['dataset'] != source_id or native.get('source') != source_id or
+                not native.get('source_native_id') or
+                row.get('source_native_id') != native['source_native_id'] or row['q'] != native['q']):
+            raise ValueError('repair label source provenance is missing or inconsistent: '+row['id'])
+        return source._repair_label_mask(native,mask)
+
     def close(self):
         self.pool.shutdown(wait=True)
         for s in self.sources.values(): s.close()

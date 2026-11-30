@@ -56,6 +56,7 @@ def test_sparse_cli_graph_matches_dense_template(model, state):
 
 
 def test_free_isolation_gradients_and_invariance(model):
+    previous_x64 = jax.config.jax_enable_x64
     jax.config.update('jax_enable_x64', True)
     try:
         base, free, inputs = case('free'); bound = AllResidueStructureFeatures(base, 'bound')
@@ -73,7 +74,7 @@ def test_free_isolation_gradients_and_invariance(model):
         rigid = inputs[1] @ rot.T + jnp.array([5., -3., 2.])
         np.testing.assert_allclose(bound_fn(rigid), bound_fn(inputs[1]), atol=1e-5)
     finally:
-        jax.config.update('jax_enable_x64', False)
+        jax.config.update('jax_enable_x64', previous_x64)
 
 
 def test_edge_pair_logits_symmetric(model):
